@@ -6,11 +6,14 @@ Override: include `# review-gate-ok: <reason>` in the Bash command.
 """
 from __future__ import annotations
 
+import base64
+import functools
 import importlib.util
 import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -29,7 +32,27 @@ except BaseException as _exc:  # noqa: BLE001 - a missing/broken gate module mus
 OVERRIDE = re.compile(r"#\s*review-gate-ok:\s*\S")
 # Loose detector; `is_gh_pr_merge` confirms token order (allows `gh pr -R … merge`).
 # Hyphen-aware word edges: `pr-merge-flow` is a skill name, not `pr … merge`.
-MERGE_RE = re.compile(r"(?<![\w-])gh(?![\w-]).*(?<![\w-])pr(?![\w-]).*(?<![\w-])merge(?![\w-])", re.S)
+class _OrderedWords:
+    """``w1 … w2 … w3`` as hyphen-aware whole words, in order, in linear time (3.2.18).
+
+    The ``.*``-joined regex this replaces backtracked over every ``gh``/``pr`` pair: ``gh pr `` × 2,000 took
+    past the hook timeout. Taking the first match of each word after the previous one decides the same thing.
+    """
+
+    def __init__(self, *words: str, flags: int = 0) -> None:
+        self._res = [re.compile(rf"(?<![\w-]){w}(?![\w-])", flags) for w in words]
+
+    def search(self, text: str) -> re.Match[str] | None:
+        pos, m = 0, None
+        for word in self._res:
+            m = word.search(text, pos)
+            if not m:
+                return None
+            pos = m.end()
+        return m
+
+
+MERGE_RE = _OrderedWords("gh", "pr", "merge")
 # Quote-smashed executable: Bash concatenates `g''h` / `g"h"` into `gh`.
 QUOTE_SMASHED_GH_RE = re.compile(r"g['\"]+h", re.I)
 # ``NAME=value``, ``NAME+=value``, and indexed ``NAME[0]=value`` / ``PATH[0]=…``.
@@ -166,10 +189,17 @@ def _consume_merge_argv_flag(
 
 
 def _shell_tokens(cmd: str) -> list[str]:
+    return list(_shell_tokens_once(cmd))  # a fresh list: callers may mutate it
+
+
+@functools.lru_cache(maxsize=256)
+def _shell_tokens_once(cmd: str) -> tuple[str, ...]:
+    """One pure-Python shlex pass per distinct text (3.2.18): the checks re-split the same command dozens of times,
+    which took seconds on an 80 KB command and let the hook timeout drop its denial."""
     try:
-        return shlex.split(cmd, posix=True)
+        return tuple(shlex.split(cmd, posix=True))
     except ValueError:
-        return cmd.split()
+        return tuple(cmd.split())
 
 
 def shell_comments(cmd: str) -> list[str]:
@@ -613,11 +643,23 @@ def _assignment_is_append(tok: str) -> bool:
     return eq > 0 and tok[eq - 1] == "+"
 
 
+def _assignment_target(tok: str) -> str:
+    """Variable name a declaration operand assigns: ``GH_HOST+=x`` → ``GH_HOST``.
+
+    ``export``/``declare``/``typeset``/``local``/``readonly`` accept ``NAME+=value``
+    and append to the inherited value, so the name is what precedes ``+=``/``=``.
+    """
+    key = tok.partition("=")[0]
+    return key[:-1] if key.endswith("+") else key
+
+
 def _skip_leading_assignments(tokens: list[str]) -> tuple[list[str], dict[str, str]]:
     """Strip leading VAR=value tokens; return (rest, assignments).
 
     Honors ``NAME+=value`` by concatenating onto a prior leading value for
-    the same name (Bash append behavior).
+    the same name. An append onto a selector or token name never reaches here:
+    ``_check_text`` blocks it first (``append_to_selector_or_token``), because the
+    inherited value it appends to cannot be known statically.
     """
     env: dict[str, str] = {}
     i = 0
@@ -655,6 +697,15 @@ ENV_VALUE_FLAGS = frozenset(
 GH_CONFIG_LOCATION_VARS = frozenset({"GH_CONFIG_DIR", "XDG_CONFIG_HOME", "HOME"})
 # Vars whose cleared (-u / -i) state the gate must mirror for host/config fidelity.
 GH_TRACKED_ENV_VARS = frozenset({"GH_HOST", "GH_REPO"}) | GH_CONFIG_LOCATION_VARS
+# Who gh is on a non-github.com host. Not tracked: a token never moves the merge target, so a dynamic value is fine;
+# the gate's lookup just mirrors a literal one so it authenticates as the merge will.
+GH_ENTERPRISE_TOKEN_VARS = frozenset({"GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"})
+# Every name whose inherited value decides the merge target or who gh is. `NAME+=x` appends to a value a static parse
+# cannot know (and Bash 3.2, Bash 5, zsh and env(1) each treat the forms differently), so an append onto one of these
+# next to `gh pr merge` is blocked, never emulated (`append_to_selector_or_token`). GH_TOKEN/GITHUB_TOKEN included.
+GH_APPEND_BLOCKED_VARS = (
+    GH_TRACKED_ENV_VARS | GH_ENTERPRISE_TOKEN_VARS | frozenset({"GH_TOKEN", "GITHUB_TOKEN"})
+)
 
 
 def _env_wrapper_state(
@@ -682,18 +733,20 @@ def _env_wrapper_state(
         if m_assign:
             key, val = m_assign.group(1), m_assign.group(2)
             if _assignment_is_append(tok):
-                out[key] = out.get(key, "") + val
+                # env(1) has no append operator: ``env NAME+=v`` sets a literal
+                # variable named ``NAME+`` and leaves ``NAME`` untouched.
+                out[key + "+"] = val
             else:
                 out[key] = val
-            cleared.discard(key)
-            cleared.discard(_env_key_base(key))
+                cleared.discard(key)
+                cleared.discard(_env_key_base(key))
             i += 1
             continue
         if tok.startswith("-"):
             # Bare ``-`` implies ``-i`` (GNU env).
             if tok in ("-", "-i", "--ignore-environment"):
                 out.clear()
-                cleared |= set(GH_TRACKED_ENV_VARS)
+                cleared |= set(GH_TRACKED_ENV_VARS) | GH_ENTERPRISE_TOKEN_VARS
                 i += 1
                 continue
             if tok.startswith("--") and "=" in tok:
@@ -1476,16 +1529,14 @@ def quote_smashed_merge(cmd: str) -> bool:
     collapsed = _collapse_empty_quotes(cmd)
     if collapsed != cmd and MERGE_RE.search(collapsed):
         return True
-    if QUOTE_SMASHED_GH_RE.search(cmd) and re.search(
-        r"(?<![\w-])pr(?![\w-]).*(?<![\w-])merge(?![\w-])", cmd, re.S | re.I
-    ):
+    if QUOTE_SMASHED_GH_RE.search(cmd) and _PR_MERGE_LOOSE_RE.search(cmd):
         return True
     return False
 
 
-_ARRAY_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=\(")
+_ARRAY_ASSIGN_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*\+?=\(")
 _ARRAY_EXPAND_TOKEN_RE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\[(@|\*)\]\}$")
-_PR_MERGE_LOOSE_RE = re.compile(r"(?<![\w-])pr(?![\w-]).*(?<![\w-])merge(?![\w-])", re.S | re.I)
+_PR_MERGE_LOOSE_RE = _OrderedWords("pr", "merge", flags=re.I)
 
 
 def _part_array_assign_has_merge(part: str) -> bool:
@@ -2141,8 +2192,40 @@ def _nested_case_or_arm_body(rest: list[str], i: int) -> str | None:
     return _pattern_arm_body(rest, i)
 
 
+# Arithmetic writes: ``=`` and every compound form (``+=``, ``-=``, ``<<=`` …), post/pre ``++``/``--``, optionally indexed.
+_ARITH_WRITE_RE = re.compile(
+    r"(?<![\w.])([A-Za-z_][\w.]*)(?:\[[^\]]*\])?\s*(?:<<|>>|[-+*/%&^|])?=(?!=)"
+    r"|(?<![\w.])([A-Za-z_][\w.]*)(?:\[[^\]]*\])?\s*(?:\+\+|--)"
+    r"|(?:\+\+|--)\s*([A-Za-z_][\w.]*)"
+)
+
+
+def _arith_expr_targets(expr: str) -> list[str]:
+    """Names written by an arithmetic expression (``GH_HOST += 1``, ``GH_HOST++``)."""
+    return [g for m in _ARITH_WRITE_RE.finditer(expr) for g in m.groups() if g]
+
+
+# Arithmetic can write any variable from anywhere in a statement (``: $((GH_HOST=1))``, nested ``$(( ((1)) + (X=1) ))``,
+# ``$((1 | (X=1)))``), and the chain splitter cuts at the ``|``/``&`` inside it. Parsing every spelling kept losing rounds,
+# so a command that uses arithmetic at all and names a variable (or expands one: ``(( $v = 1 ))``) is read as a write.
+_ARITH_OPEN_RE = re.compile(r"\(\(|\blet\b")
+_DYNAMIC_OUTSIDE_ARITH_RE = re.compile(r"\$(?!\(\()|`")
+_NAME_WORD_RE = re.compile(r"[A-Za-z_]\w*")
+
+
+def arithmetic_may_write(cmd: str, is_name) -> bool:
+    """Fail closed: ``cmd`` has arithmetic and mentions (or may expand into) a name ``is_name`` accepts.
+
+    Over-blocks a comparison or a read (``let 'GH_HOST==1'``, ``echo '$((GH_HOST=1))'``) on purpose: a merge command has
+    no reason to do arithmetic on a selector, and a static parser of shell arithmetic is the gap this replaces.
+    """
+    if not _ARITH_OPEN_RE.search(cmd):
+        return False
+    return bool(_DYNAMIC_OUTSIDE_ARITH_RE.search(cmd)) or any(is_name(w) for w in _NAME_WORD_RE.findall(cmd))
+
+
 def _arith_assignment_targets(part: str) -> list[str]:
-    """Return name operands assigned by ``((…))`` / ``let`` in ``part``.
+    """Return name operands assigned by a leading ``((…))`` / ``let`` in ``part``.
 
     Covers sticky ``((PATH=0))``, spaced ``(( PATH = 0 ))``, and ``let PATH=0``.
     """
@@ -2160,9 +2243,13 @@ def _arith_assignment_targets(part: str) -> list[str]:
         j = 0
         while j < len(args):
             tok = args[j]
-            key, has_eq, _val = tok.partition("=")
-            if has_eq and key:
-                names.append(key)
+            key = _assignment_target(tok)
+            has_eq = "=" in tok
+            found = _arith_expr_targets(tok)
+            if found or (has_eq and key):
+                names.extend(found)
+                if has_eq and key:
+                    names.append(key)
                 j += 1
                 continue
             if j + 1 < len(args) and args[j + 1] == "=":
@@ -2183,8 +2270,7 @@ def _arith_assignment_targets(part: str) -> list[str]:
             inner = inner[2:]
         if inner.endswith("))"):
             inner = inner[:-2]
-        for m in re.finditer(r"(?<![\w.])([A-Za-z_][\w.]*)\s*=", inner):
-            names.append(m.group(1))
+        names.extend(_arith_expr_targets(inner))
         # Dynamic tokens inside the arithmetic expression.
         for tok in rest[i:]:
             if _var_target_dynamic(tok):
@@ -2243,7 +2329,7 @@ def sets_path_override(part: str) -> bool:
         for tok in rest[i + 1 :]:
             if tok.startswith("-") or tok.startswith("+"):
                 continue
-            key, _, _val = tok.partition("=")
+            key = _assignment_target(tok)
             if _is_path_name(key) or _var_target_dynamic(key):
                 return True
         return False
@@ -2309,7 +2395,7 @@ def path_override_for_merge(cmd: str) -> bool:
     parts = [p for p, _ in split_shell_chains(cmd)] or [cmd]
     if not any(is_gh_pr_merge(p) for p in parts):
         return False
-    return any(sets_path_override(p) for p in parts)
+    return arithmetic_may_write(cmd, _is_path_name) or any(sets_path_override(p) for p in parts)
 
 
 def _is_tracked_gh_name(name: str) -> bool:
@@ -2355,7 +2441,7 @@ def _part_exports_tracked_gh(part: str) -> bool:
         for tok in rest[i + 1 :]:
             if tok.startswith("-") and "=" not in tok:
                 continue
-            key = tok.split("=", 1)[0]
+            key = _assignment_target(tok)
             if _is_tracked_gh_name(key):
                 return True
         return False
@@ -2365,8 +2451,8 @@ def _part_exports_tracked_gh(part: str) -> bool:
         for tok in rest[i + 1 :]:
             if tok.startswith("-") or tok.startswith("+"):
                 continue
-            key, has_assign, _val = tok.partition("=")
-            if has_assign and _is_tracked_gh_name(key):
+            key = _assignment_target(tok)
+            if "=" in tok and _is_tracked_gh_name(key):
                 return True
         return False
     # ``for GH_HOST in …`` / ``select GH_HOST in …`` assign each element to NAME.
@@ -2414,6 +2500,35 @@ def _part_exports_tracked_gh(part: str) -> bool:
     return False
 
 
+_APPEND_NAME_ALT = "|".join(sorted(GH_APPEND_BLOCKED_VARS))
+# `NAME+=`, `NAME[i]+=` (the subscript may nest brackets, `NAME[a[0]]+=`: lazy up to the last `]` before `+=`), with quotes the shell would drop (`"NAME"+=x`, `'NAME'+=x`) and optional blanks before `+=`
+# for the arithmetic spelling. Whole text, not one parsed word: bare prefix, export/declare/typeset/local/readonly,
+# `env NAME+=x`, a nested `bash -c '…'` string and a repeated append all spell it the same way.
+_APPEND_ASSIGN_RE = re.compile(
+    rf"(?<![A-Za-z0-9_\"'])[\"']*(?:{_APPEND_NAME_ALT})(?:\[[\s\S]*?\])?[\"']*\s*\+="
+)
+
+
+def append_to_selector_or_token(cmd: str) -> bool:
+    """True when a command with ``gh pr merge`` appends (``+=``) to a selector or token variable.
+
+    ``NAME+=x`` appends to the INHERITED value, which a static parse cannot know, and the shells disagree on the
+    form (Bash 5 and zsh append for a bare prefix and for ``export``/``declare``; macOS Bash 3.2 runs a bare prefix
+    with only ``x``; ``env NAME+=x`` sets a variable literally named ``NAME+``). Emulating each of them took three
+    rounds of review, so none is emulated: any append onto GH_REPO, GH_HOST, the gh config location, either
+    enterprise token, GH_TOKEN or GITHUB_TOKEN beside a merge is blocked. Over-blocking (a quoted mention, an
+    unrelated segment) is the chosen failure; a merge has no reason to append to these.
+
+    Both patterns are read on the raw text and on its quote-removed form, because Bash drops quotes inside a word
+    before it looks at it: ``p"r" m"erge"`` is the verb ``pr merge`` and ``GH_"ENTERPRISE_TOKEN"+=x`` is the name
+    ``GH_ENTERPRISE_TOKEN``, and neither matches as written.
+    """
+    for text in (cmd, _dequote_shell_text(cmd)):
+        if MERGE_RE.search(text) and _APPEND_ASSIGN_RE.search(text):
+            return True
+    return False
+
+
 def prior_tracked_gh_export(cmd: str) -> bool:
     """True when an earlier segment mutates GH_HOST/config before a merge.
 
@@ -2422,6 +2537,8 @@ def prior_tracked_gh_export(cmd: str) -> bool:
     rather than validating the wrong host.
     """
     parts = [p for p, _ in split_shell_chains(cmd)] or [cmd]
+    if any(is_gh_pr_merge(p) for p in parts) and arithmetic_may_write(cmd, _is_tracked_gh_name):
+        return True
     seen_export = False
     for part in parts:
         if is_gh_pr_merge(part):
@@ -2469,7 +2586,7 @@ def _part_unsets_tracked_gh(part: str) -> bool:
                 if "n" in tok[1:]:
                     drop_export = True
                 continue
-            key = tok.split("=", 1)[0]
+            key = _assignment_target(tok)
             if drop_export and (
                 _is_tracked_gh_name(key) or _var_target_dynamic(key)
             ):
@@ -2486,7 +2603,7 @@ def _part_unsets_tracked_gh(part: str) -> bool:
             continue
         if tok.startswith("-"):
             continue
-        key = tok.split("=", 1)[0]
+        key = _assignment_target(tok)
         if unexport_mark and (
             _is_tracked_gh_name(key) or _var_target_dynamic(key)
         ):
@@ -2708,7 +2825,7 @@ def _part_bash_cmds_override(part: str) -> bool:
         for tok in rest[i + 1 :]:
             if tok.startswith("-") or tok.startswith("+"):
                 continue
-            key, _, _val = tok.partition("=")
+            key = _assignment_target(tok)
             if _is_bash_cmds_override_target(key):
                 return True
         return False
@@ -2881,7 +2998,7 @@ def _part_sets_bash_env(part: str) -> bool:
         for tok in rest[i + 1 :]:
             if tok.startswith("-") or tok.startswith("+"):
                 continue
-            key = tok.split("=", 1)[0]
+            key = _assignment_target(tok)
             if _env_key_base(key) == "BASH_ENV":
                 return True
         return False
@@ -3014,14 +3131,15 @@ def _repo_operand_unresolvable(repo: str | None) -> bool:
 def _env_overlay_unresolvable(val: str | None) -> bool:
     """True when a command-scoped env overlay still needs shell expansion.
 
-    Covers ``$`` / backticks and leading ``~`` (Bash tilde-expands unquoted
-    ``~/…`` / ``~user/…``; after ``shlex`` we cannot tell quoting, so fail closed).
+    Covers ``$`` / backticks and ``~`` at the start or after a ``:`` (Bash
+    tilde-expands unquoted ``~/…`` / ``~user/…`` in an assignment value, also
+    after each colon: ``PATH=a:~``; after ``shlex`` we cannot tell quoting, so fail closed).
     """
     if not val:
         return False
     if _repo_operand_unresolvable(val):
         return True
-    return val.startswith("~")
+    return val.startswith("~") or ":~" in val
 
 
 def _normalize_repo_operand(val: str) -> str:
@@ -3442,8 +3560,8 @@ def _child_gh_env(
     touches = (
         "GH_HOST" in overlays
         or "GH_REPO" in overlays
-        or any(k in overlays for k in GH_CONFIG_LOCATION_VARS)
-        or bool(cleared & GH_TRACKED_ENV_VARS)
+        or any(k in overlays for k in GH_CONFIG_LOCATION_VARS | GH_ENTERPRISE_TOKEN_VARS)
+        or bool(cleared & (GH_TRACKED_ENV_VARS | GH_ENTERPRISE_TOKEN_VARS))
         or scrub_gh_repo
     )
     if not touches:
@@ -3470,6 +3588,11 @@ def _child_gh_env(
             _apply_overlay_env_var(env, overlays, key)
             if key in env and env[key]:
                 env[key] = _absolutize_config_path(env[key], cwd)
+    for key in GH_ENTERPRISE_TOKEN_VARS:  # the lookup authenticates as the merge will, not as the hook
+        if key in cleared and key not in env_assigns:
+            env.pop(key, None)
+        else:
+            _apply_overlay_env_var(env, overlays, key)
     return env
 
 
@@ -3558,13 +3681,17 @@ def resolve_pr_number(
 def payload_cwd(payload: dict, inp: dict) -> str:
     """AEC puts cwd at the top level; some harnesses nest it under tool_input."""
     for candidate in (
+        inp.get("dir_path"),  # Gemini run_shell_command: the dir the command runs in
+        inp.get("workdir"),  # Codex exec_command: the same, 3.8.2; before it the session cwd decided the repo
         payload.get("cwd"),
         payload.get("working_directory"),
         inp.get("working_directory"),
         inp.get("cwd"),
     ):
         if candidate:
-            return str(candidate)
+            # 3.2.18: resolve symlinks before `..`, as the shell does; a lexical collapse of `<link>/..` names
+            # the link's parent, a different checkout from the one the command runs in.
+            return os.path.realpath(str(candidate))
     return os.getcwd()
 
 
@@ -3725,6 +3852,18 @@ def _deadline() -> float:
     return (_HOOK_STARTED if _HOOK_STARTED is not None else time.monotonic()) + HOOK_BUDGET_S
 
 
+def _budgeted_run():
+    """subprocess.run with a timeout of whatever is left of check_one's budget (or a fresh one)."""
+    deadline = gate._GH_DEADLINE.get() or _deadline()
+
+    def run(args, **kw):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise subprocess.TimeoutExpired(args, 0)
+        return subprocess.run(args, capture_output=True, text=True, timeout=left, **kw)
+    return run
+
+
 def forged_gate_check(
     owner: str, name: str, number: int, head: str, hostname: str | None, env: dict[str, str] | None
 ) -> str | None:
@@ -3736,16 +3875,9 @@ def forged_gate_check(
     not evaluate), or running out of the time budget all block. A well-formed empty listing blocks only
     where the repo has the gate workflow.
     """
-    deadline = gate._GH_DEADLINE.get() or _deadline()  # check_one's budget when called from there
+    run = _budgeted_run()
     base = dict(env if env is not None else os.environ)
     host = ["--hostname", hostname] if hostname else []
-
-    def run(args, **kw):
-        left = deadline - time.monotonic()
-        if left <= 0:
-            raise subprocess.TimeoutExpired(args, 0)
-        return subprocess.run(args, capture_output=True, text=True, timeout=left, **kw)
-
     try:
         listing = run(["gh", "api", *host, "--paginate",
                        f"repos/{owner}/{name}/commits/{head}/check-runs?per_page=100&filter=all"], env=base)
@@ -3775,6 +3907,95 @@ def forged_gate_check(
     return f"review-gate blocked merge: forged-check step exited {proc.returncode}:\n- {detail}"
 
 
+SECURITY_LANE = FORGED_CHECK.with_name("check-security-scan.py")
+
+
+def security_lane_check(
+    owner: str, name: str, number: int, head: str, hostname: str | None, env: dict[str, str] | None
+) -> str | None:
+    """Run the Review Gate's security lane (check-security-scan.py) locally before a merge; None when it passes.
+
+    CI's gate run can be minutes old: the default branch may have changed the scan config or policy since, or
+    the scan may have aged out. The lane re-reads all of it now. A repo without the scan workflow on its
+    default branch exits 0 ("not enabled"). Fails closed: a lane exit 1 (failed) or 2 (could not evaluate),
+    a missing script, an unreadable default branch, or running out of the time budget all block. A block from a
+    lane that is not the default branch's scripts/check-security-scan.py says to re-vendor review-gate: re-running
+    Security Scan cannot clear a verdict the gate's own lane would not give.
+    """
+    run = _budgeted_run()
+    base = dict(env if env is not None else os.environ)
+    host = ["--hostname", hostname] if hostname else []
+    try:
+        repo = run(["gh", "api", *host, f"repos/{owner}/{name}"], env=base)
+        try:
+            branch = json.loads(repo.stdout).get("default_branch") if repo.returncode == 0 else None
+        except (ValueError, AttributeError):
+            branch = None
+        if not isinstance(branch, str) or not branch:
+            detail = repo.stderr.strip() or "no output"
+            return f"review-gate: could not read the default branch of {owner}/{name} for the security lane: {detail}"
+        child = {**base, "REPO": f"{owner}/{name}", "PR_NUMBER": str(number), "SHA": head, "DEFAULT_BRANCH": branch}
+        for key in ("GITHUB_ACTIONS", "GITHUB_WORKFLOW_SHA"):  # this is not a gate run, even inside Actions (check h)
+            child.pop(key, None)
+        if hostname:
+            child["GH_HOST"] = hostname
+        proc = run([sys.executable, "-I", str(SECURITY_LANE)], env=child)
+        if proc.returncode != 0:
+            lane = run(["gh", "api", *host, f"repos/{owner}/{name}/contents/scripts/check-security-scan.py?ref={branch}"],
+                       env=base)
+    except subprocess.TimeoutExpired:
+        return (f"review-gate blocked merge: the security lane did not finish within {HOOK_BUDGET_S:.0f} s "
+                "of the hook starting (GitHub slow or unreachable); retry the merge")
+    if proc.returncode == 0:
+        return None
+    detail = proc.stderr.strip().replace("::error::", "") or "no output"
+    try:
+        differs = lane.returncode == 0 and base64.b64decode(json.loads(lane.stdout)["content"]) != SECURITY_LANE.read_bytes()
+    except (ValueError, KeyError, TypeError, OSError):
+        differs = False  # unreadable: nothing shows the lanes differ, and the plain block below still blocks
+    if differs:
+        return (f"review-gate blocked merge: security lane exited {proc.returncode}, and this machine's lane "
+                f"({SECURITY_LANE}) is not {branch}'s scripts/check-security-scan.py, so it may not give the gate's "
+                "verdict: re-vendor review-gate so the local skill and the repo's installed copy match, then retry "
+                f"the merge:\n- {detail}")
+    return f"review-gate blocked merge: security lane exited {proc.returncode}:\n- {detail}"
+
+
+VENDORED_CHECK = FORGED_CHECK.with_name("check-vendored-skill.py")
+
+
+def vendored_skill_check(
+    owner: str, name: str, head: str, hostname: str | None, env: dict[str, str] | None
+) -> str | None:
+    """CS-VENDORED-BEHIND-BLOCKS 3.3: re-run the gate's vendored-skill check live; None when it passes.
+
+    The gate's green can predate an upstream release, so the agent merge re-reads upstream's digest now. Only a
+    repo whose default branch carries scripts/check-vendored-skill.py (its update to the enforcement release has
+    merged) is checked; elsewhere its own old gate decides (plan Step 4.2, bootstrap). Fails closed: an unreadable
+    default branch, a failed check (FAIL or UNVERIFIED), a missing script, or running out of the budget all block.
+    """
+    run = _budgeted_run()
+    base = dict(env if env is not None else os.environ)
+    host = ["--hostname", hostname] if hostname else []
+    try:
+        on = run(["gh", "api", *host, "--silent", f"repos/{owner}/{name}/contents/scripts/{VENDORED_CHECK.name}"],
+                 env=base)
+        if on.returncode != 0 and "HTTP 404" in on.stderr:
+            return None
+        if on.returncode != 0:
+            detail = on.stderr.strip() or "no output"
+            return f"review-gate: could not tell whether {owner}/{name} enforces the vendored-skill check: {detail}"
+        child = {**base, "GH_HOST": hostname} if hostname else base
+        proc = run([sys.executable, "-I", str(VENDORED_CHECK), "--repo", f"{owner}/{name}", "--sha", head], env=child)
+    except subprocess.TimeoutExpired:
+        return (f"review-gate blocked merge: the vendored-skill check did not finish within {HOOK_BUDGET_S:.0f} s "
+                "of the hook starting (GitHub slow or unreachable); retry the merge")
+    if proc.returncode == 0:
+        return None
+    detail = (proc.stdout.strip() + "\n" + proc.stderr.strip()).strip() or "no output"
+    return f"review-gate blocked merge: vendored-skill check exited {proc.returncode}:\n- " + detail.replace("\n", "\n- ")
+
+
 def check_one(segment: str, cwd: str | None) -> str | None:
     deadline = _deadline()  # one budget for every gh call below, PR resolution included
     number, repo, err, scrub_gh_repo = resolve_pr_number(segment, cwd=cwd, deadline=deadline)
@@ -3792,13 +4013,103 @@ def check_one(segment: str, cwd: str | None) -> str | None:
             reasons = gate.evaluate(pr)
             if reasons:
                 return "review-gate blocked merge:\n" + "\n".join(f"- {r}" for r in reasons)
-            return forged_gate_check(owner, name, number, pr.get("headRefOid") or "", hostname, child_env)
+            head = pr.get("headRefOid") or ""
+            return (forged_gate_check(owner, name, number, head, hostname, child_env)
+                    or vendored_skill_check(owner, name, head, hostname, child_env)
+                    or security_lane_check(owner, name, number, head, hostname, child_env))
     except Exception as e:  # noqa: BLE001
         # Fail closed: infra / GraphQL errors must not silently allow merges.
         return f"review-gate: gate check failed: {e}"
 
 
+COMMIT_MESSAGE_HINT = (
+    " A commit message that names `gh pr merge` is blocked because commit hooks can run it:"
+    " write the message to a file and use `git commit -F <file>`."
+)
+def names_git_commit(cmd: str) -> bool:
+    """`git … commit` within one shell segment, in linear time (3.2.18: the regex form backtracked
+    quadratically, and on a huge command it ran after the deny until the hook timeout dropped the denial)."""
+    for segment in re.split(r"[;&|\n]", cmd):
+        git = re.search(r"\bgit\b", segment)
+        if git and re.search(r"\bcommit\b", segment[git.end():]):
+            return True
+    return False
+
+
+_ANSI_C_RE = re.compile(r"\$'((?:[^'\\]|\\.)*)'", re.S)
+_ANSI_C_SIMPLE = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r", "t": "\t",
+                  "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
+_ANSI_C_NUMERIC = {"x": re.compile(r"[0-9a-fA-F]{1,2}"), "u": re.compile(r"[0-9a-fA-F]{1,4}"),
+                   "U": re.compile(r"[0-9a-fA-F]{1,8}")}
+_OCTAL_RE = re.compile(r"[0-7]{1,3}")
+
+
+def _decode_ansi_c(body: str) -> str:
+    """Bash's ``$'…'`` escapes (``\\x67`` → ``g``); an escape Bash does not know keeps its backslash."""
+    out: list[str] = []
+    i, n = 0, len(body)
+    while i < n:
+        ch = body[i]
+        if ch != "\\" or i + 1 >= n:
+            out.append(ch)
+            i += 1
+            continue
+        c = body[i + 1]
+        num = _ANSI_C_NUMERIC.get(c)
+        if c in _ANSI_C_SIMPLE:
+            out.append(_ANSI_C_SIMPLE[c])
+            i += 2
+        elif num and (m := num.match(body, i + 2)):
+            out.append(chr(min(int(m.group(), 16), 0x10FFFF)))
+            i = m.end()
+        elif (m := _OCTAL_RE.match(body, i + 1)):
+            out.append(chr(int(m.group(), 8) & 0xFF))
+            i = m.end()
+        elif c == "c" and i + 2 < n:
+            out.append(chr(ord(body[i + 2]) & 0x1F))
+            i += 3
+        else:
+            out.append(ch + c)
+            i += 2
+    return "".join(out)
+
+
+def normalize_command(cmd: str) -> str:
+    """The one normalization every check reads (3.2.18): what Bash does to the text before it splits words.
+
+    Joins backslash-newline continuations and rewrites each ``$'…'`` as the single-quoted literal it decodes
+    to, so ``g\\<newline>h`` and ``$'\\x67\\x68'`` reach the checks as ``gh``. Linear in the input.
+    shortcut: this ignores quoting context (``'a\\<newline>b'`` and ``"$'x'"`` are rewritten too), so
+    check_command also checks the raw text and denies when either does; move it into the tokenizer-first
+    redesign (plan owed) and drop the second pass then.
+    """
+    out: list[str] = []
+    i, n = 0, len(cmd)
+    while i < n:  # an escaped backslash (``\\\\``) is kept whole, so only a lone ``\\<newline>`` joins
+        if cmd[i] == "\\" and i + 1 < n:
+            if cmd[i + 1] != "\n":
+                out.append(cmd[i : i + 2])
+            i += 2
+            continue
+        out.append(cmd[i])
+        i += 1
+    return _ANSI_C_RE.sub(
+        lambda m: "'" + _decode_ansi_c(m.group(1)).replace("'", "'\\''") + "'", "".join(out)
+    )
+
+
 def check_command(cmd: str, cwd: str | None = None) -> str | None:
+    """Decide on the normalized text, and on the raw text too when normalizing changed it: deny if either
+    denies, so a rewrite that mis-tracks quoting can only add a denial, never drop one. Raw goes first because
+    its denial is the more specific one (``$'\\x67\\x68'`` is a dynamic name there, a plain ``'gh'`` after)."""
+    norm = normalize_command(cmd)
+    err = _check_text(cmd, cwd)
+    if err or norm == cmd:
+        return err
+    return _check_text(norm, cwd)
+
+
+def _check_text(cmd: str, cwd: str | None) -> str | None:
     # Inspect executable/expanding heredocs before stripping their bodies.
     if executable_heredoc_merge(cmd):
         return (
@@ -3894,6 +4205,15 @@ def check_command(cmd: str, cwd: str | None = None) -> str | None:
         return (
             "review-gate: command-scoped PATH override with `gh pr merge` "
             "(can swap the `gh` binary); unset PATH for the merge command"
+        )
+    # `NAME+=x` appends to an inherited value the gate cannot know (3.9.3: blocked in every form, never emulated).
+    if append_to_selector_or_token(cmd):
+        return (
+            "review-gate: `+=` append onto GH_REPO/GH_HOST/GH_CONFIG_DIR/XDG_CONFIG_HOME/HOME/"
+            "GH_ENTERPRISE_TOKEN/GITHUB_ENTERPRISE_TOKEN/GH_TOKEN/GITHUB_TOKEN beside `gh pr merge` "
+            "(appends to an inherited value the gate cannot see, and shells disagree on it); "
+            "assign the whole value with `=` on the merge command itself "
+            "(e.g. `GH_HOST=… gh -R owner/repo pr merge <n>`)"
         )
     # Prior `export`/`declare -x` of GH_HOST=… is invisible to the merge-segment env.
     if prior_tracked_gh_export(cmd):
@@ -4033,6 +4353,19 @@ def check_command(cmd: str, cwd: str | None = None) -> str | None:
     return None
 
 
+# The checks must answer before hooks.json's 25 s timeout_ms: a hook killed at its timeout loses its denial.
+# Above HOOK_BUDGET_S, so the forged-check step's own budget message wins when that step is the slow one.
+CHECK_DEADLINE_S = 22.0
+
+
+class _CheckDeadline(Exception):
+    pass
+
+
+def _raise_deadline(signum: int, frame: object) -> None:
+    raise _CheckDeadline
+
+
 def main() -> int:
     global _HOOK_STARTED
     _HOOK_STARTED = time.monotonic()
@@ -4049,7 +4382,23 @@ def main() -> int:
     if not isinstance(cmd, str) or not cmd:
         return 0
     cwd = payload_cwd(payload, inp)
-    err = check_command(cmd, cwd)
+    # Deny rather than be killed: SIGALRM interrupts the checks between bytecodes (POSIX; Windows has no alarm).
+    armed = hasattr(signal, "setitimer")
+    if armed:
+        signal.signal(signal.SIGALRM, _raise_deadline)
+        signal.setitimer(signal.ITIMER_REAL, CHECK_DEADLINE_S)
+    try:
+        hint = COMMIT_MESSAGE_HINT if names_git_commit(cmd) else ""  # decided before the deny, in linear time
+        err = check_command(cmd, cwd)
+    except _CheckDeadline:
+        print(f"review-gate merge guard: the checks did not finish within {CHECK_DEADLINE_S:.0f} s; blocked. "
+              "Split the command, or run `gh -R owner/repo pr merge <n>` on its own", file=sys.stderr)
+        return 2
+    finally:
+        if armed:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+    if err:
+        err += hint
     if err:
         print(err, file=sys.stderr)
         return 2

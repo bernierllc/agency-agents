@@ -40,6 +40,28 @@ if fail and __import__("re").search(fail["pattern"], " ".join(args)):
 HEAD = "a" * 40
 created_path = os.path.join(state, "created.json")
 created = json.load(open(created_path)) if os.path.exists(created_path) else []
+if path.count("/") == 2:  # repos/<owner>/<repo>: the security refresh's default-branch read
+    print(json.dumps({"default_branch": fixture.get("default_branch", "main")})); sys.exit(0)
+if "/branches/" in path:  # the security lane's read of the default branch tip
+    if "/" in path.split("/branches/", 1)[1]:  # GitHub 404s a branch name whose slash is not %2F-encoded
+        print("gh: Not Found (HTTP 404)", file=sys.stderr); sys.exit(1)
+    print(json.dumps({"commit": {"sha": fixture.get("branch_tip", "c" * 40)}})); sys.exit(0)
+if "/compare/" in path:  # the security lane's ancestry check of a dispatch run's head_sha against that tip
+    base, head = path.split("/compare/")[1].split("...")
+    if fixture.get("compare_fails"):
+        sys.exit(1)
+    status = fixture.get("compare", {}).get(head, "identical" if base == head else "diverged")
+    print(json.dumps({"status": status})); sys.exit(0)
+if "-X" in args and ("POST" in args or "DELETE" in args) and ("/dispatches" in path or path.endswith("/rerun") or "/labels" in path):  # the security refresh
+    with open(os.path.join(state, "posts.log"), "a") as posts:
+        posts.write(" ".join(args) + (" as=" + os.environ.get("GH_TOKEN", "") if "/labels" in path else "") + "\n")
+    if any(__import__("re").search(f, " ".join(args)) for f in fixture.get("post_not_found", [])):
+        print("gh: Not Found (HTTP 404)", file=sys.stderr); sys.exit(1)
+    if any(__import__("re").search(f, " ".join(args)) for f in fixture.get("post_404", [])):
+        print("gh: Label does not exist (HTTP 404)", file=sys.stderr); sys.exit(1)
+    if any(__import__("re").search(f, " ".join(args)) for f in fixture.get("post_fails", [])):
+        print("gh: Resource not accessible by integration (HTTP 403)", file=sys.stderr); sys.exit(1)
+    sys.exit(0)
 if "-X" in args and "POST" in args:
     check_id = 900 + len(created)
     ext = next((a.split("=", 1)[1] for a in args if a.startswith("external_id=")), None)
@@ -57,6 +79,9 @@ if path.endswith("/contents/.github/workflows/review-gate.yml"):  # merge-guard'
     if wf is True:
         sys.exit(0)
     print("gh: Not Found (HTTP 404)" if wf is False else "gh: Bad Gateway (HTTP 502)", file=sys.stderr); sys.exit(1)
+if path.split("?")[0].endswith("/contents/scripts"):  # the gate's listing of the trusted scripts
+    print(json.dumps([{"name": n, "type": "file", "sha": fixture.get("script_shas", {}).get(n, "5" * 40)}
+                      for n in fixture["scripts"]])); sys.exit(0)
 if "/contents/scripts/" in path:
     name = path.split("/contents/scripts/")[1].split("?")[0]
     src = fixture["scripts"].get(name)
@@ -70,15 +95,80 @@ if "/check-runs" in path and "/commits/" in path:
         print(fixture["raw_listing"]); sys.exit(0)
     runs = fixture["check_runs"] + created + fixture.get("own_jobs", [])
     page2 = fixture.get("page2", [])  # served only to --paginate, as a second concatenated page
-    print(json.dumps({"total_count": len(runs) + len(page2), "check_runs": runs}))
+    pages = [{"total_count": len(runs) + len(page2), "check_runs": runs}]
     if page2 and "--paginate" in args:
-        print(json.dumps({"total_count": len(runs) + len(page2), "check_runs": page2}))
+        pages.append({"total_count": len(runs) + len(page2), "check_runs": page2})
+    print(json.dumps(pages) if "--slurp" in args else "\n".join(json.dumps(p) for p in pages))
     sys.exit(0)
-if "/actions/runs/" in path and ".display_title" in args:  # the wrapper's run-title provenance lookup
-    run_id = path.rsplit("/", 1)[1]
-    if run_id not in fixture.get("titles", {}):
+if path.split("/check-runs/")[-1].isdigit():  # the security lane's read of the newest scanner job's check run
+    check_id = int(path.rsplit("/", 1)[1])
+    found = [c for c in fixture["check_runs"] + fixture.get("own_jobs", []) if c.get("id") == check_id]
+    if not found:
         sys.exit(1)
-    print(fixture["titles"][run_id]); sys.exit(0)
+    print(json.dumps(found[0])); sys.exit(0)
+if "/actions/workflows/" in path and "/runs?" in path and "event=workflow_dispatch" in path:  # the lane's re-scans
+    found = fixture.get("dispatch_runs", [])
+    print(json.dumps([{"total_count": len(found), "workflow_runs": found}])); sys.exit(0)
+if "/actions/workflows/" in path and "/runs?" in path:  # the security lane's scanner-run discovery, slurped
+    wf = path.split("/actions/workflows/")[1].split("/")[0]
+    found = []
+    for i, pair in fixture.get("runs", {}).items():
+        if not pair.split("\t")[0].endswith("/" + wf):
+            continue
+        meta = dict(fixture.get("run_meta", {}).get(i, {}))
+        if isinstance(meta.get("status"), list):  # one status per read: a run that finishes while polled
+            seen_path = os.path.join(state, f"status-{i}.count")
+            seen = int(open(seen_path).read()) if os.path.exists(seen_path) else 0
+            open(seen_path, "w").write(str(seen + 1))
+            meta["status"] = meta["status"][min(seen, len(meta["status"]) - 1)]
+        found.append({"id": int(i), "path": pair.split("\t")[0], "event": pair.split("\t")[1], **meta})
+    print(json.dumps([{"total_count": len(found), "workflow_runs": found}])); sys.exit(0)
+if path.endswith("/annotations"):  # the security lane's read of one check run's annotations, slurped
+    found = fixture.get("annotations", {}).get(path.split("/")[-2])
+    if found is None:
+        sys.exit(1)
+    print(json.dumps([found])); sys.exit(0)
+if "/contents/.claude" in path:  # the policy revision's merge-guard directory: absent unless listed
+    listing = fixture.get("contents", {}).get(path.split("/contents/", 1)[1])
+    if listing is None:
+        print("gh: Not Found (HTTP 404)", file=sys.stderr); sys.exit(1)
+    print(json.dumps(listing)); sys.exit(0)
+if "/contents/.github" in path:  # the security lane's directory listings, keyed by "<dir>?ref=<ref>"
+    key = path.split("/contents/", 1)[1]
+    default = ([{"name": "review-gate.yml", "type": "file", "sha": "0" * 40}] if key.startswith(".github/workflows?")
+               else {"type": "file", "sha": "0" * 40} if key.startswith(".github/workflows/review-gate.yml?ref=") else None)
+    listing = fixture.get("contents", {}).get(key, default)
+    if listing is None:
+        sys.exit(1)
+    if isinstance(listing, dict) and "raw" in listing:  # a body that is not JSON, served verbatim
+        print(listing["raw"], end=""); sys.exit(0)
+    print(json.dumps(listing)); sys.exit(0)
+if "/pulls?" in path and "state=open" in path:  # the security refresh's open PR listing, one page
+    print(json.dumps([fixture.get("open_pulls", [])])); sys.exit(0)
+if "/pulls?" in path:  # the wrapper's head-repo/branch PR listing (3.2.16), one page
+    if "branch_pulls_raw" in fixture:
+        print(fixture["branch_pulls_raw"]); sys.exit(0)
+    if fixture.get("branch_pulls") is None:  # null: that lookup fails
+        sys.exit(1)
+    print(json.dumps([fixture["branch_pulls"]])); sys.exit(0)
+if "/pulls/" in path:
+    if fixture.get("pull") is None:  # null: that lookup fails
+        sys.exit(1)
+    print(json.dumps(fixture["pull"])); sys.exit(0)
+if "/actions/runs/" in path and "/jobs?" in path:  # the security lane's job listing for one run, slurped
+    found = fixture.get("jobs", {}).get(path.split("/")[-2])
+    if found is None:
+        sys.exit(1)
+    print(json.dumps([{"total_count": len(found), "jobs": found}])); sys.exit(0)
+if "/actions/runs/" in path and "--jq" not in args:  # the wrapper's one run read: head fields and title (3.2.17)
+    run_id = path.rsplit("/", 1)[1]
+    heads, title = fixture.get("run_heads", {}).get(run_id), fixture.get("titles", {}).get(run_id)
+    pair = fixture.get("runs", {}).get(run_id)
+    if heads is None and title is None and pair is None:
+        sys.exit(1)
+    # a missing piece is absent from the run JSON, which must fail closed where the wrapper reads it
+    print(json.dumps({**(dict(zip(("path", "event"), pair.split("\t"))) if pair else {}), **(heads or {}),
+                      **({"display_title": title} if title else {})})); sys.exit(0)
 if "/actions/runs/" in path:
     run_id = path.rsplit("/", 1)[1]
     if run_id not in fixture["runs"]:
@@ -118,6 +208,27 @@ def run_title(pr):
 
 
 RG_PATH = ".github/workflows/review-gate.yml"
+HEAD_SHA = "a" * 40
+
+
+def pull(head_ref="chore/revendor-review-gate", head_repo="o/r", head_sha=HEAD_SHA):
+    return {"number": 7, "created_at": "2026-11-20T10:00:00Z", "base": {"ref": "main", "repo": {"full_name": "o/r", "default_branch": "main"}},
+            "head": {"ref": head_ref, "sha": head_sha, "repo": {"full_name": head_repo}}}
+
+
+# The gate's own run, as the provenance check reads it: PR #7's head, and #7 alone on its head branch.
+PROVENANCE = {"pull": pull(), "branch_pulls": [{"number": 7, "head": {"sha": HEAD_SHA, "ref": "chore/revendor-review-gate"},
+                                                "created_at": "2026-11-20T10:00:00Z", "closed_at": None}]}
+
+
+def other_pr(number, sha="c" * 40, created_at="2026-11-18T10:00:00Z", closed_at="2026-11-19T10:00:00Z"):
+    return {"number": number, "head": {"sha": sha}, "created_at": created_at, "closed_at": closed_at}
+
+
+def run_heads(head_branch="chore/revendor-review-gate", head_repo="o/r", head_sha=HEAD_SHA,
+              created_at="2026-11-20T10:00:05Z"):
+    return {"head_sha": head_sha, "head_branch": head_branch, "head_repository": {"full_name": head_repo},
+            "created_at": created_at}
 
 
 class ForgedGateWorkflow(unittest.TestCase):
@@ -133,9 +244,14 @@ class ForgedGateWorkflow(unittest.TestCase):
             (bindir / "gh").write_text(FAKE_GH); (bindir / "gh").chmod(0o755)
             passing_checker = tmp / "check-review-gate.py"
             passing_checker.write_text("import os, sys\nprint('review-gate ok')\nsys.exit(int(os.environ['FAKE_CHECKER_RC']))\n")
-            scripts = {"check-review-gate.py": str(passing_checker),
+            # the vendored-skill check has its own tests (test_vendored_behind.py); here it passes unless told not to
+            vendored = tmp / "check-vendored-skill.py"
+            vendored.write_text("import os, sys\nprint(os.environ.get('FAKE_VENDORED_OUT', 'OK vendored'), *sys.argv[1:])\n"
+                                "sys.exit(int(os.environ.get('FAKE_VENDORED_RC', '0')))\n")
+            scripts = {"check-review-gate.py": str(passing_checker), "check-vendored-skill.py": str(vendored),
                        "check-forged-gate-names.py": str(SCRIPTS / "check-forged-gate-names.py"),
-                       "check-forged-review-gate.py": str(SCRIPTS / "check-forged-review-gate.py")}
+                       "check-forged-review-gate.py": str(SCRIPTS / "check-forged-review-gate.py"),
+                       "check-security-scan.py": str(SCRIPTS / "check-security-scan.py")}
             for name in missing:
                 scripts.pop(name)
             for name in empty:
@@ -146,10 +262,12 @@ class ForgedGateWorkflow(unittest.TestCase):
                 {"scripts": scripts, "check_runs": check_runs, "listing_fails": listing_fails,
                  "runs": {**{i: TRUSTED_RUN for i in own_ids}, **(runs or {})},
                  "titles": {i: run_title(n) for i, (n, _) in zip(own_ids, prs)},
+                 **PROVENANCE, "run_heads": {i: run_heads() for i in own_ids},
                  "own_jobs": [job("Review Gate", int(i)) for i in own_ids], **(fixture or {})}))
             workdir = tmp / "job"; workdir.mkdir()
             env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}", FAKE_STATE=str(tmp), GH_TOKEN="x",
-                       PR_NUMBER="7", REPO="o/r", SHA="a" * 40, DEFAULT_BRANCH="main")
+                       PR_NUMBER="7", REPO="o/r", SHA="a" * 40, DEFAULT_BRANCH="main",
+                       GITHUB_ACTIONS="true", GITHUB_WORKFLOW_SHA="9" * 40)  # what the runner always sets
             # The block writes the trusted scripts to /tmp/<name>; point that at this test's own dir.
             script = run_block().replace("/tmp/", f"{workdir}/")
             self.rcs = []
@@ -234,7 +352,8 @@ class ForgedGateWorkflow(unittest.TestCase):
                             fixture={"titles": {"600": run_title(7), "517": run_title(8)}})
         self.assertEqual(rc, 1, out)
         self.assertIn("'Review Gate - PR #8', not 'Review Gate - PR #7'", out)
-        self.assertFalse([c for c in self.calls if "/pulls" in c], self.calls)  # no PR listing to fool
+        # 517 is rejected on its title alone, read with its head fields in the run's one fetch (3.2.17, #134)
+        self.assertEqual(self.calls.count("api repos/o/r/actions/runs/517"), 1, self.calls)
 
     def test_failed_listing_fails_closed(self):
         rc, out = self.gate([], listing_fails=True)
@@ -342,13 +461,15 @@ class ForgedGateWorkflow(unittest.TestCase):
 
 class WrapperReason(unittest.TestCase):
     def test_wrapper_reason_still_holds(self):
-        # The wrapper exists only because the vendored map protects the other name with no trusted pair.
-        # If a re-vendor changes that, revisit (or delete) the wrapper.
+        # The wrapper exists because downstream repos still publish the main-via-staging name from other
+        # Actions jobs, so it scopes the detector to `Review Gate`. 3.2.20 re-vendored aec's map, which now
+        # pins that name to the guard's own pull_request_target job (the guard sees its own in-progress run).
         import importlib.util
         spec = importlib.util.spec_from_file_location("cfgn", SCRIPTS / "check-forged-gate-names.py")
         detector = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(detector)
-        self.assertEqual(detector.PROTECTED["PRs into main must come from staging"], set())
+        self.assertEqual(detector.PROTECTED["PRs into main must come from staging"],
+                         {(".github/workflows/main-via-staging.yml", "pull_request_target")})
         self.assertEqual(detector.PROTECTED["Review Gate"],
                          {(".github/workflows/review-gate.yml", "pull_request_target")})
         header = (SCRIPTS / "check-forged-review-gate.py").read_text()
@@ -363,7 +484,8 @@ class WrapperDetector(unittest.TestCase):
             bindir = Path(tmp); (bindir / "gh").write_text(FAKE_GH); (bindir / "gh").chmod(0o755)
             (bindir / "fixture.json").write_text(json.dumps({
                 "scripts": {}, "check_runs": check_runs, "runs": runs,
-                "titles": {i: run_title(7) for i in runs}, **(fixture or {})}))
+                "titles": {i: run_title(7) for i in runs}, **PROVENANCE,
+                "run_heads": {i: run_heads() for i in runs}, **(fixture or {})}))
             env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}", FAKE_STATE=tmp, REPO="o/r", PR_NUMBER="7")
             for key, value in env_over.items():
                 if value is None:
@@ -374,6 +496,7 @@ class WrapperDetector(unittest.TestCase):
                 stdin = json.dumps({"total_count": len(check_runs), "check_runs": check_runs})
             proc = subprocess.run([sys.executable, str(SCRIPTS / "check-forged-review-gate.py")], input=stdin,
                                   env=env, capture_output=True, text=True)
+            self.calls = (bindir / "calls.log").read_text().splitlines() if (bindir / "calls.log").exists() else []
             return proc.returncode, proc.stderr
 
     def test_gate_job_from_the_trusted_pair_exits_0(self):
@@ -387,22 +510,151 @@ class WrapperDetector(unittest.TestCase):
 
     def test_trusted_pair_job_of_another_pr_exits_1(self):
         # A closed-unmerged child's run on this head: no PR listing shows it, its run title does.
-        for title in ("Review Gate - PR #8", "Review Gate - PR #77", "Review Gate - PR", "Review Gate"):
+        for title in ("Review Gate - PR #8", "Review Gate - PR #77", " Review Gate - PR #8 "):  # stripped, as before
             with self.subTest(title=title):
                 rc, err = self.wrapper([job("Review Gate", 517)], {"517": TRUSTED_RUN},
                                        fixture={"titles": {"517": title}})
                 self.assertEqual(rc, 1, err)
                 self.assertIn("not 'Review Gate - PR #7'", err)
-                # 3.2.13: another PR's real run title names that PR and the fix; any other title does not
-                other = re.fullmatch(r"Review Gate - PR #(\d+)", title)
-                if other:
-                    self.assertIn("shared head sha, not this PR's run: ", err)
-                    self.assertIn(f"this head sha is also PR #{other.group(1)}'s head, and that PR's Review Gate "
-                                  "run is listed on it. Push a new commit to this PR (an empty commit works) so it "
-                                  "has a head of its own", err)
-                else:
-                    self.assertIn("from an untrusted Actions job", err)
-                    self.assertNotIn("is also PR #", err)
+                # 3.2.13: another PR's real run title names that PR and the fix
+                self.assertIn("shared head sha, not this PR's run: ", err)
+                self.assertIn(f"this head sha is also PR #{title.strip().rsplit('#', 1)[1]}'s head, and that PR's Review Gate "
+                              "run is listed on it. Push a new commit to this PR (an empty commit works) so it "
+                              "has a head of its own", err)
+
+    # 3.2.16: the run title is not trust. A default branch whose review-gate.yml predates run-name (defect 4)
+    # titles the gate's run with the PR title, which the PR author writes. Every run takes one provenance path.
+    def gate_run(self, title=None, pair=TRUSTED_RUN, **fixture):
+        return self.wrapper([job("Review Gate", 530)], {"530": pair},
+                            fixture={"titles": {"530": title or run_title(7)}, **fixture})
+
+    def test_own_run_passes_on_provenance_whatever_its_title(self):
+        for title in (run_title(7), "chore: re-vendor review-gate 3.2.16", "Review Gate - PR", "Review Gate"):
+            with self.subTest(title=title):
+                rc, err = self.gate_run(title)
+                self.assertEqual(rc, 0, err)
+
+    def test_fork_pr_run_from_its_fork_exits_0(self):
+        rc, err = self.gate_run(pull=pull(head_repo="fork/r"), run_heads={"530": run_heads(head_repo="fork/r")})
+        self.assertEqual(rc, 0, err)
+
+    def test_older_closed_pr_from_the_same_branch_is_ignored(self):
+        rc, err = self.gate_run(branch_pulls=[*PROVENANCE["branch_pulls"], other_pr(3)])
+        self.assertEqual(rc, 0, err)
+
+    def test_run_of_another_pr_exits_1_even_titled_as_this_prs(self):
+        # Codex P1 r4649920913: a PR sharing #7's sha, titled `Review Gate - PR #7`, was accepted on its title.
+        cases = {
+            "other path": dict(pair=".github/workflows/forge.yml\tpull_request_target"),
+            "other event": dict(pair=f"{RG_PATH}\tpull_request"),
+            "run from a fork, PR in this repo": dict(run_heads={"530": run_heads(head_repo="fork/r")}),
+            "run from this repo, PR from a fork": dict(pull=pull(head_repo="fork/r")),
+            "other head branch": dict(run_heads={"530": run_heads(head_branch="other")}),
+            "other head sha": dict(run_heads={"530": run_heads(head_sha="b" * 40)}),
+            "run older than the PR": dict(run_heads={"530": run_heads(created_at="2026-11-19T10:00:00Z")}),
+            "another open PR on this head sha": dict(branch_pulls=[*PROVENANCE["branch_pulls"],
+                                                                   other_pr(9, HEAD_SHA, closed_at=None)]),
+            # commits/{sha}/pulls omits closed-unmerged PRs; a later one closed on this sha still counts.
+            "later PR closed unmerged on this sha": dict(branch_pulls=[
+                *PROVENANCE["branch_pulls"], other_pr(9, HEAD_SHA, "2026-11-20T10:00:01Z", "2026-11-20T10:00:03Z")]),
+            "PR on this branch open at the run, since moved on": dict(branch_pulls=[
+                *PROVENANCE["branch_pulls"], other_pr(9, "d" * 40, "2026-11-20T09:00:00Z", None)]),
+        }
+        for title in (run_title(7), "chore: re-vendor review-gate 3.2.16"):
+            for label, kwargs in cases.items():
+                with self.subTest(title=title, case=label):
+                    rc, err = self.gate_run(title, **kwargs)
+                    self.assertEqual(rc, 1, err)
+                    self.assertIn("forged check 'Review Gate'", err)
+                    if label.startswith("later"):  # closed: its head is frozen, so a new commit does help
+                        self.assertIn("this head sha is also PR #9's head. Push a new commit", err)
+                    if label.startswith(("another", "PR on")):  # open: a new commit is its head too
+                        self.assertIn("PR #9 is also open from head branch", err)
+
+    # 3.2.18 (Codex P1): an empty listing proved nothing, yet read as "no competing PR". The listing must
+    # positively contain this PR, on this head ref and sha, or the run cannot be attributed to it.
+    def test_listing_without_this_pr_exits_2(self):
+        me = PROVENANCE["branch_pulls"][0]
+        cases = {
+            "no pages": dict(branch_pulls_raw="[]"),
+            "one empty page": dict(branch_pulls=[]),
+            "only another PR": dict(branch_pulls=[other_pr(3)]),
+            "malformed JSON": dict(branch_pulls_raw="[[{"),
+            "this PR on another sha": dict(branch_pulls=[{**me, "head": {**me["head"], "sha": "e" * 40}}]),
+            "this PR on another ref": dict(branch_pulls=[{**me, "head": {**me["head"], "ref": "other"}}]),
+            "this PR without a ref": dict(branch_pulls=[{**me, "head": {"sha": HEAD_SHA}}]),
+        }
+        for label, kwargs in cases.items():
+            with self.subTest(case=label):
+                rc, err = self.gate_run(**kwargs)
+                self.assertEqual(rc, 2, err)
+        rc, err = self.gate_run(branch_pulls=[me])  # a valid listing holding only this PR still passes
+        self.assertEqual(rc, 0, err)
+
+    # 3.2.18 (Codex P2): with two OPEN PRs on one head branch, a new commit becomes both PRs' head, so the
+    # push-a-commit advice never helps. It holds only when the other PR is closed (its head is frozen).
+    def test_open_pr_on_the_same_branch_names_close_or_split(self):
+        for sha in (HEAD_SHA, "d" * 40):
+            with self.subTest(sha=sha):
+                rc, err = self.gate_run(branch_pulls=[*PROVENANCE["branch_pulls"],
+                                                      other_pr(9, sha, "2026-11-20T09:00:00Z", None)])
+                self.assertEqual(rc, 1, err)
+                self.assertIn("shared head sha, not this PR's run: ", err)
+                self.assertIn("PR #9 is also open from head branch 'chore/revendor-review-gate', so a new commit "
+                              "becomes its head too. Close PR #9 or open each PR from its own head branch", err)
+                self.assertNotIn("Push a new commit", err)
+
+    # Codex P2 on f9f4dce: a run titled for another PR took an early return with push-a-new-commit advice, even
+    # when that PR is open on this head branch, where a new commit becomes its head too.
+    def test_run_titled_for_another_open_pr_names_close_or_split(self):
+        rc, err = self.gate_run(run_title(9), branch_pulls=[*PROVENANCE["branch_pulls"],
+                                                            other_pr(9, HEAD_SHA, "2026-11-20T09:00:00Z", None)])
+        self.assertEqual(rc, 1, err)
+        self.assertIn("not 'Review Gate - PR #7'", err)
+        self.assertIn("Close PR #9 or open each PR from its own head branch", err)
+        self.assertNotIn("Push a new commit", err)
+
+    def test_missing_or_mistyped_provenance_exits_2(self):
+        # Codex P2 r4649920164: null == null matched, and a null pull.head raised AttributeError (exit 1).
+        no_head = {**pull(), "head": None}
+        cases = {
+            "pull lookup fails": dict(pull=None),
+            "run lookup fails": dict(run_heads={}),
+            "listing fails": dict(branch_pulls=None),
+            "listing not pages": dict(branch_pulls_raw="{}"),
+            "listing entry not a PR": dict(branch_pulls_raw="[[{}]]"),
+            "null head sha on both": dict(pull=pull(head_sha=None), run_heads={"530": run_heads(head_sha=None)}),
+            "null head ref and branch": dict(pull=pull(head_ref=None), run_heads={"530": run_heads(head_branch=None)}),
+            "empty head ref and branch": dict(pull=pull(head_ref=""), run_heads={"530": run_heads(head_branch="")}),
+            "pull.head null": dict(pull=no_head),
+            "fork deleted (head.repo null)": dict(pull={**pull(), "head": {**pull()["head"], "repo": None}}),
+            "PR created_at missing": dict(pull={k: v for k, v in pull().items() if k != "created_at"}),
+            "listed PR head sha null": dict(branch_pulls=[*PROVENANCE["branch_pulls"],
+                                                          {**other_pr(9, closed_at=None), "head": {"sha": None}}]),
+            "listed PR number a string": dict(branch_pulls=[*PROVENANCE["branch_pulls"], {**other_pr(9), "number": "9"}]),
+            "listed PR closed_at a number": dict(branch_pulls=[*PROVENANCE["branch_pulls"], {**other_pr(9), "closed_at": 0}]),
+        }
+        for title in (run_title(7), "chore: re-vendor review-gate 3.2.16"):
+            for label, kwargs in cases.items():
+                with self.subTest(title=title, case=label):
+                    rc, err = self.gate_run(title, **kwargs)
+                    self.assertEqual(rc, 2, err)
+
+    # #134: every gate run on a head used to refetch the PR, the branch PR listing and its run (~4 calls each),
+    # inside merge-guard's 20 s budget. One PR read, one listing read, and each distinct run read once.
+    def test_many_gate_runs_fetch_the_pr_and_listing_once(self):
+        ids = [str(540 + n) for n in range(12)]
+        jobs = [job("Review Gate", int(i)) for i in ids] + [job("Review Gate", int(ids[0]))]  # a rerun's 2nd job
+        rc, err = self.wrapper(jobs, {i: TRUSTED_RUN for i in ids})
+        self.assertEqual(rc, 0, err)
+        count = lambda pattern: sum(1 for c in self.calls if re.search(pattern, c))
+        self.assertEqual(count(r"repos/o/r/pulls/7\b"), 1, self.calls)
+        self.assertEqual(count(r"repos/o/r/pulls\?"), 1, self.calls)
+        for i in ids:
+            with self.subTest(run=i):
+                # 3.2.18 (Codex P2): one read per run gives path, event, head fields and title together
+                self.assertEqual(count(rf"actions/runs/{i}\b"), 1, self.calls)
+        self.assertEqual(len(self.calls), len(ids) + 2, self.calls)
 
     def test_untrusted_jobs_exit_1(self):
         for pair in (".github/workflows/forge.yml\tpull_request",
@@ -434,6 +686,108 @@ class WrapperDetector(unittest.TestCase):
                 self.assertEqual(rc, 2, err)
 
 
+class DetectorProtectedNames(unittest.TestCase):
+    """The real check-forged-gate-names.py, unscoped, as main-via-staging.yml runs it.
+
+    3.10.1: the shared map is repo-neutral (Review Gate and the main-source guard). A repo's own trusted check
+    name is opt-in through EXTRA_PROTECTED_CHECKS; `Notion Sync` (claude-skills #152) is the worked example.
+    """
+    NOTION_RUN = ".github/workflows/notion-sync.yml\tpull_request_target"
+    NOTION_EXTRA = json.dumps({"Notion Sync": [[".github/workflows/notion-sync.yml", "pull_request_target"]]})
+
+    def detector(self, check_runs, runs, extra=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = Path(tmp); (bindir / "gh").write_text(FAKE_GH); (bindir / "gh").chmod(0o755)
+            (bindir / "fixture.json").write_text(json.dumps({"runs": runs}))
+            env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}", FAKE_STATE=tmp, REPO="o/r")
+            env.pop("EXTRA_PROTECTED_CHECKS", None)
+            if extra is not None:
+                env["EXTRA_PROTECTED_CHECKS"] = extra
+            stdin = json.dumps({"total_count": len(check_runs), "check_runs": check_runs})
+            proc = subprocess.run([sys.executable, str(SCRIPTS / "check-forged-gate-names.py")], input=stdin,
+                                  env=env, capture_output=True, text=True)
+            return proc.returncode, proc.stderr
+
+    def test_notion_sync_is_not_protected_by_default(self):
+        # A repo-specific name is not in the shared map: a forged-looking job under it passes without opt-in.
+        rc, err = self.detector([job("Notion Sync", 602)], {"602": ".github/workflows/forge.yml\tpull_request"})
+        self.assertEqual(rc, 0, err)
+
+    def test_the_shared_names_stay_protected_without_any_opt_in(self):
+        for name in ("Review Gate", "PRs into main must come from staging"):
+            with self.subTest(name=name):
+                rc, err = self.detector([job(name, 605)], {"605": ".github/workflows/forge.yml\tpull_request"})
+                self.assertEqual(rc, 1, err)
+                self.assertIn(f"forged check '{name}'", err)
+
+    def test_the_pinned_notion_sync_job_is_clean_when_opted_in(self):
+        rc, err = self.detector([job("Notion Sync", 601)], {"601": self.NOTION_RUN}, self.NOTION_EXTRA)
+        self.assertEqual(rc, 0, err)
+
+    def test_notion_sync_from_another_workflow_or_event_is_forged_when_opted_in(self):
+        for pair in (".github/workflows/forge.yml\tpull_request_target",
+                     ".github/workflows/forge.yml\tpull_request",
+                     ".github/workflows/notion-sync.yml\tpull_request",  # a PR-edited notion-sync.yml
+                     ".github/workflows/notion-sync.yml\tpush"):
+            with self.subTest(pair=pair):
+                rc, err = self.detector([job("Notion Sync", 602)], {"602": pair}, self.NOTION_EXTRA)
+                self.assertEqual(rc, 1, err)
+                self.assertIn("forged check 'Notion Sync'", err)
+                self.assertIn("runs/602", err)
+
+    def test_forged_notion_sync_beside_the_genuine_one_is_still_forged(self):
+        rc, err = self.detector([job("Notion Sync", 601), job("Notion Sync", 603)],
+                                {"601": self.NOTION_RUN, "603": ".github/workflows/forge.yml\tpull_request"},
+                                self.NOTION_EXTRA)
+        self.assertEqual(rc, 1, err)
+        self.assertIn("runs/603", err)
+        self.assertNotIn("runs/601", err)
+
+    def test_notion_sync_daily_is_not_protected_even_when_opted_in(self):
+        # Exact-name match: the daily audit's job (schedule, its own file) shares only a prefix.
+        rc, err = self.detector([job("Notion Sync (daily)", 604), job("Notion Sync", 601)],
+                                {"604": ".github/workflows/notion-sync-daily.yml\tschedule", "601": self.NOTION_RUN},
+                                self.NOTION_EXTRA)
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("Notion Sync (daily)", err)
+
+    def test_an_opt_in_adds_to_the_shared_names_and_never_replaces_them(self):
+        rc, err = self.detector([job("Review Gate", 605), job("Notion Sync", 601)],
+                                {"605": ".github/workflows/forge.yml\tpull_request", "601": self.NOTION_RUN},
+                                self.NOTION_EXTRA)
+        self.assertEqual(rc, 1, err)
+        self.assertIn("forged check 'Review Gate'", err)
+
+    def test_an_unset_opt_in_means_no_extra_names(self):
+        rc, err = self.detector([job("Notion Sync", 602)], {"602": ".github/workflows/forge.yml\tpull_request"}, None)
+        self.assertEqual(rc, 0, err)
+
+    def test_a_bad_opt_in_exits_2_fail_closed(self):
+        redefine = json.dumps({"Review Gate": [[".github/workflows/x.yml", "pull_request_target"]]})
+        for label, raw in (("set but empty", ""), ("not json", "{nope"), ("empty object", "{}"), ("list", "[]"),
+                           ("redefines a shared name", redefine),
+                           ("empty pair list", json.dumps({"Notion Sync": []})),
+                           ("pair too long", json.dumps({"Notion Sync": [["a", "b", "c"]]})),
+                           ("non-string pair", json.dumps({"Notion Sync": [["a", 1]]})),
+                           # a repeated key would keep only the last pin: the forged workflow could replace the real one
+                           ("duplicate key", '{"Notion Sync": [["a.yml", "pull_request_target"]], '
+                                             '"Notion Sync": [["forge.yml", "pull_request"]]}'),
+                           ("deeply nested", "[" * 5000 + "0" + "]" * 5000),
+                           # raw 0xff in the env var reaches Python as a lone surrogate, never a real check name
+                           ("non-utf-8 bytes", '{"Notion Sync\udcff": [[".github/workflows/notion-sync.yml", '
+                                               '"pull_request_target"]]}'),
+                           # a JSON escape decodes to the same lone surrogate in a name or a pair string
+                           # a blank name can never match a real check, so the opt-in would protect nothing
+                           ("empty name", '{"": [["a.yml", "pull_request_target"]]}'),
+                           ("whitespace-only name", '{" \\t": [["a.yml", "pull_request_target"]]}'),
+                           ("surrogate escape in a name", '{"Notion Sync\\udcff": [["a.yml", "pull_request_target"]]}'),
+                           ("surrogate escape in a pair", '{"Notion Sync": [["a\\udcff.yml", "pull_request_target"]]}')):
+            with self.subTest(label=label):
+                rc, err = self.detector([job("Notion Sync", 601)], {"601": self.NOTION_RUN}, raw)
+                self.assertEqual(rc, 2, err)
+                self.assertIn("failing closed", err)
+
+
 class MergeGuardForgedStep(unittest.TestCase):
     """3.2.13 (SEC-MVS-01 rung 1): merge-guard runs the forged-check wrapper before a merge, fail closed."""
 
@@ -445,7 +799,8 @@ class MergeGuardForgedStep(unittest.TestCase):
             mg.HOOK_BUDGET_S = budget
         with tempfile.TemporaryDirectory() as tmp:
             bindir = Path(tmp); (bindir / "gh").write_text(FAKE_GH); (bindir / "gh").chmod(0o755)
-            (bindir / "fixture.json").write_text(json.dumps({"scripts": {}, "runs": {}, "titles": {}, **fixture}))
+            (bindir / "fixture.json").write_text(json.dumps({"scripts": {}, "runs": {}, "titles": {}, **PROVENANCE,
+                                                             "run_heads": {"506": run_heads()}, **fixture}))
             env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}", FAKE_STATE=tmp)
             return mg.forged_gate_check("o", "r", 7, "a" * 40, None, env)
 
@@ -578,18 +933,65 @@ class MergeGuardForgedStep(unittest.TestCase):
         self.assertIn("could not list check runs on aaaaaaaaaaaa", msg)
 
 
+# First pr-merge-flow release whose every copy documents the installed-skill command (1.4.2 shipped both).
+COP_DOC_FIXED_IN = (1, 4, 3)
+
+
+def cop_doc_skip_reason(doc_path: Path) -> str | None:
+    """Why the cop-command check cannot apply to this sibling pr-merge-flow, or None to check it.
+
+    Vendored repos carry whatever pr-merge-flow they installed; an older copy predates the
+    documented command and is that repo's upgrade to make, not a review-gate failure.
+    """
+    if not doc_path.exists():
+        return "pr-merge-flow is not installed beside review-gate (vendored layout)"
+    m = re.search(r"^version:\s*(\d+)\.(\d+)\.(\d+)", doc_path.read_text(), re.M)
+    if not m:
+        return "pr-merge-flow SKILL.md carries no version"
+    if tuple(map(int, m.groups())) < COP_DOC_FIXED_IN:
+        return f"vendored pr-merge-flow {'.'.join(m.groups())} predates the documented cop command"
+    return None
+
+
+def assert_cop_doc_uses_installed_skill(tc: unittest.TestCase, doc: str) -> None:
+    runs = [l for l in doc.splitlines() if "python3" in l and "check-forged-review-gate.py" in l]
+    tc.assertTrue(runs)
+    for line in runs:
+        tc.assertIn("python3 ~/.claude/skills/review-gate/scripts/check-forged-review-gate.py", line)
+        tc.assertNotRegex(line, r"python3 (\./)?scripts/")
+
+
 class CopMergeCommand(unittest.TestCase):
     def test_documented_command_never_runs_the_pr_checkout(self):
         # A PR controls its checkout's scripts/, so the cop's merge-time run must use the installed skill.
         doc_path = SKILL.parent / "pr-merge-flow" / "SKILL.md"
-        if not doc_path.exists():
-            self.skipTest("pr-merge-flow is not installed beside review-gate (vendored layout)")
-        doc = doc_path.read_text()
-        runs = [l for l in doc.splitlines() if "python3" in l and "check-forged-review-gate.py" in l]
-        self.assertTrue(runs)
-        for line in runs:
-            self.assertIn("python3 ~/.claude/skills/review-gate/scripts/check-forged-review-gate.py", line)
-            self.assertNotRegex(line, r"python3 (\./)?scripts/")
+        reason = cop_doc_skip_reason(doc_path)
+        if reason:
+            self.skipTest(reason)
+        assert_cop_doc_uses_installed_skill(self, doc_path.read_text())
+
+    def test_absent_or_older_vendored_copy_skips_and_current_passes(self):
+        installed = "python3 ~/.claude/skills/review-gate/scripts/check-forged-review-gate.py --pr 5"
+        docs = {
+            "1.4.1": "---\nversion: 1.4.1\n---\nno cop command yet\n",
+            "1.4.2": "---\nversion: 1.4.2\n---\npython3 scripts/check-forged-review-gate.py --pr 5\n",
+            "1.4.3": f"---\nversion: 1.4.3\n---\n{installed}\n",
+            "1.5.2": f"---\nversion: 1.5.2\n---\n{installed}\n",
+        }
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIn("not installed", cop_doc_skip_reason(Path(d) / "SKILL.md"))
+            for version, text in docs.items():
+                path = Path(d) / f"{version}.md"
+                path.write_text(text)
+                with self.subTest(version=version):
+                    if version in ("1.4.1", "1.4.2"):
+                        self.assertIn("predates", cop_doc_skip_reason(path))
+                    else:
+                        self.assertIsNone(cop_doc_skip_reason(path))
+                        assert_cop_doc_uses_installed_skill(self, text)
+        # A current copy that regresses to the PR checkout's scripts/ still fails.
+        with self.assertRaises(AssertionError):
+            assert_cop_doc_uses_installed_skill(self, "python3 scripts/check-forged-review-gate.py --pr 5")
 
 
 class InstalledCopies(unittest.TestCase):
@@ -599,7 +1001,8 @@ class InstalledCopies(unittest.TestCase):
         root = next((d for d in SKILL.parents if (d / ".github/workflows/review-gate.yml").is_file()), None)
         if root is None:
             self.skipTest("review-gate is not installed into a repo above this skill")
-        for name in ("check-forged-gate-names.py", "check-forged-review-gate.py", "check-review-gate.py"):
+        for name in ("check-forged-gate-names.py", "check-forged-review-gate.py", "check-review-gate.py",
+                     "check-security-scan.py"):
             self.assertEqual((root / "scripts" / name).read_bytes(), (SCRIPTS / name).read_bytes(), name)
         self.assertEqual((root / ".github/workflows/review-gate.yml").read_bytes(), TEMPLATE.read_bytes())
 

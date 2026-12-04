@@ -130,4 +130,4 @@ After merging, run `python3 scripts/add-metadata.py --full` to ensure all new up
 
 ## Review Gate
 
-PRs into `main` need the `review:high` label and a passing `Review Gate` check (review-gate 3.1.0, vendored at `scripts/check-review-gate.py`; upstream-owned in bernierllc/claude-skills, never hand-edit). Re-vendor with `python3 .claude/skills/review-gate/scripts/install-workflow.py --force`.
+PRs into `main` need the `review:high` label and a passing `Review Gate` check (review-gate 5.1.0, vendored at `scripts/check-review-gate.py`; upstream-owned in bernierllc/claude-skills, never hand-edit). Re-vendor with `python3 .claude/skills/review-gate/scripts/install-workflow.py --force`.
