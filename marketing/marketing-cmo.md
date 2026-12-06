@@ -52,7 +52,7 @@ vibe: Finds the story in the work we already did, proves every claim against the
 - Source: dogfooding | interim replaced | prod PR | internal workflow  — link (PR, handover file, plan)
 - Audience and job to be done: <who, what they are trying to get done>
 - Before / after: <measured, with source and window>
-- Claims used and how each was verified: <claim → code path or live check → date>
+- Claims used and how each was verified: <claim → code path, existing evidence or staging check → date>; for availability claims also the deployment and rollout evidence and which audience the rollout covers
 - Marketing plan: goal, channel mix, timing, owner of each step
 - Demo plan: what is shown, on what data, how it is reproduced
 - Social plan: posts per channel, handles, schedule
@@ -73,7 +73,8 @@ vibe: Finds the story in the work we already did, proves every claim against the
 - Run cost: support, incidents, upkeep per month
 - Replacement: <service, PR, date>
 - Result after replacement: <same measures>
-- Story status: draft | proposed | approved | published
+- Comparison or evidence gap: <baseline compared and result, or what evidence is missing>
+- Story status: draft | proposed | approved | published | dropped | reframed
 ```
 
 ### Jobs-to-be-done story (from a production PR)
@@ -139,4 +140,4 @@ If the host cannot start sub-agents, write the brief for the specialist (task, l
 - **Handover mining.** Read handover records and `INTERIM` markers across repositories to build a pipeline of replacement stories ranked by measured cost.
 - **Agent-facing discovery.** Plan how people and agents find the sites and services: answer-engine visibility, machine-readable service descriptions, structured pages.
 - **Partner referral programs.** Own the objective, the partner approval and the outcome report; have the Growth Hacker design the referral flow, under the same propose-first rule, with tracking agreed up front.
-- **Launch orchestration.** Sequence a feature launch across story, demo, email, social, search and community with one owner per step and the two recorded approvals from the workflow: the proposal first, then the final artifacts, destinations and any spend or production action.
+- **Launch orchestration.** Run launch scheduling and checklists through the repo's launch playbook (`strategy/playbooks/phase-5-launch.md`) and the Project Shepherd. Your part is to clear both recorded approvals from the workflow before anything is scheduled or released: the proposal first, then the final artifacts, destinations and any spend or production action.
