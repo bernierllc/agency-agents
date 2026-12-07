@@ -1,7 +1,7 @@
 ---
 name: review-gate
 description: Enforce adversarial review before merge via a trusted pull_request_target gate and PreToolUse merge guard. Use when installing review gates on a repo, when merge must wait for unresolved threads or unanswered P2s, or when doctoring whether a repo's ruleset and review-gate.yml are configured. Companion to adversarial-review and pr-merge-flow.
-version: 5.2.4
+version: 5.3.1
 author: Bernier LLC
 ---
 
@@ -66,6 +66,8 @@ aec run-script skill:review-gate reply-close.py -- -R my-org/my-app --pr 12 --th
 Name exactly one disposition: `--fixed` (writes `fixed in <head>`), `--tracked <Notion URL>` (only when the fix is a separate planned unit that already has a plan file; otherwise fix the P2 now) or `--not-a-finding <reason>`. Nothing is inferred, and fixed is never the default. `--head` must equal the PR's live head, or the helper refuses, so a reply cannot vouch for a head nobody reviewed. It refuses a thread from another PR and a `--thread` that is not a `PRRT_` id, and warns when your repo permission is below write, since the gate then counts the reply only if GitHub lists you as an owner, member or collaborator. `--dry-run` runs every check and prints the reply without posting it. Exit 0 = posted (or the dry run passed), 1 = a check failed and nothing was posted, 2 = usage or API error. It never resolves the thread and never changes labels, the body or checks: it prints the command that re-fires the gate, for you to run.
 
 3.4.0 adds `scripts/reply-close.py` (above) and `tests/test_reply_close.py`. Authors run it through `aec run-script`; it is not vendored into repos, and the workflow, checker and detector bytes are unchanged, so there is nothing to re-vendor.
+
+Upgrading to 5.3.1 (documentation only): the "Grouping Dependabot updates" section is corrected. It said Dependabot opens one PR per action per workflow file (it opens one per dependency update), told you to group the bumps in the installed workflow files although a bump there makes `doctor-review-gate.py --strict` exit 1, and told you to add a whole `groups:` block to an entry that already has one (a duplicate YAML key). No workflow, checker, detector, template or script byte changed. The published `contentDigest` still changes (SKILL.md is in it), so the gate and doctor report a vendored 5.3.0 as behind upstream until you re-vendor: run `install-workflow.py --force` (add `--doctor-job` where installed) from the repo root, using the 5.3.1 copy of this skill's script (the vendored 5.3.0 script leaves a clean 5.3.0 install as it is). If you vendor the skill as a git submodule, first advance its pin to a commit that contains 5.3.1 and stage it, or the install updates files while the pin still records 5.3.0. Where the skill is vendored as a git submodule, the optional doctor workflow does not initialise submodules, so its job fails there until that template is fixed (tracked on claude-skills#214). Found by a consumer's Codex high review of its 5.3.0 vendoring PR, which merged 5.3.0 as it was because the text is documentation only.
 
 Upgrading to 5.2.4 (tests only): `tests/test_adversarial_review_shape.py` moved to `adversarial-review/tests/`, because adversarial-review 3.0.0 moved the rules it pins into that skill's `references/` and a test of one skill's text belongs to that skill. No workflow, checker, detector or template byte changed. The published `contentDigest` still changes (a file left the skill), so the gate reports a vendored 5.2.3 as behind upstream until you re-vendor with `install-workflow.py --force` (add `--doctor-job` where installed).
 
@@ -310,6 +312,34 @@ untrusted code.
 ## Merge guard
 
 PreToolUse blocks `gh pr merge` (including `--auto`) when `check-review-gate.py` fails for that PR. **Required form for any compound shell command** (`&&`, `||`, `;`, newlines, subshells, `export`, …): `gh -R owner/repo pr merge <n>` (literal repo). The guard does **not** model cwd/`cd`/`export GH_REPO`/subshell interactions across segments — pass `-R` instead. A selector on the merge itself (`GH_REPO=… gh pr merge`, `env GH_REPO=… gh …`, `GH_HOST=…`) is read into the lookup, and a literal `GH_ENTERPRISE_TOKEN`/`GITHUB_ENTERPRISE_TOKEN` overlay reaches the gate's `gh` calls too (3.8.3). A single-segment `gh pr merge <n>` in the tool cwd is still allowed. Override with `# review-gate-ok: <reason>` in the command only for escapes the repo owner approved.
+
+## Grouping Dependabot updates
+
+By default Dependabot opens one PR per dependency update, so each action it bumps is its own PR, and every one of those PRs restarts CI and review. Grouping folds the bumps for one ecosystem and directory into one PR. This is documentation only: `install-workflow.py` never writes `.github/dependabot.yml`, so add it yourself. The comment names every workflow file the installer writes (a `tests` check fails when this list falls behind the installer).
+
+```yaml
+# .github/dependabot.yml
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      # One PR holding the matching action bumps for the directory (.github/workflows/, plus a root action.yml or action.yaml if present). A plain group also covers
+      # the generated copies this skill installs, which the doctor compares byte for byte (see below):
+      #   .github/workflows/review-gate.yml
+      #   .github/workflows/review-gate-refresh.yml
+      #   .github/workflows/review-gate-doctor.yml           (only with --doctor-job)
+      #   .github/workflows/review-gate-security-refresh.yml (only when review-gate-security-scan.yml exists)
+      github-actions:
+        patterns:
+          - "*"
+```
+
+The files listed in the comment are generated, and Dependabot edits them like any other workflow: its action bump makes `doctor-review-gate.py --strict` exit 1, because an installed file now differs from its template (the doctor compares the Security Refresh workflow only while the security scan marker exists). In a grouped PR, revert the edit to those files before you merge it. The bump itself ships upstream, as a new version of this skill (the templates pin each action by commit SHA), and reaches you by re-vendoring: advance a submodule pin to a commit with that version first, then, from the repo root, run `install-workflow.py --force` from the checkout that contains the bump you want (5.3.1 or later), with `--doctor-job` where the doctor workflow is installed. To stop Dependabot touching the generated files, list them under the entry's `exclude-paths:` (other workflows stay eligible). Alternatively an `ignore:` entry for `actions/create-github-app-token` stops that bump, but it also stops it in any workflow of yours that uses the same action. `actions/checkout` is shared with your own workflows, so it cannot be ignored without freezing them; when the doctor workflow is installed, a PR that bumps it touches that file too.
+
+If the file already has a `github-actions` entry with no `groups:` key, add `groups:` to that entry with the `github-actions:` group and its `patterns` under it. If the entry already has a `groups:` key, put the group under that key, or reuse a `github-actions` group you copied from 5.3.0: a second `groups:` key, or a second group of the same name, is a duplicate YAML key. Dependabot assigns each dependency to the first group that matches it. If the file has no such entry, add the whole entry above.
 
 ## Apply across your repos
 
