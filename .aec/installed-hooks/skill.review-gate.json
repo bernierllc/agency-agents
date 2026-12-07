@@ -2,22 +2,22 @@
   "schema_version": 1,
   "item_type": "skill",
   "item_key": "review-gate",
-  "item_version": "5.2.4",
-  "hooks_file_hash": "sha256:d396bb22b7297bb33903f78c3c4e7328fc48269fb6a47069fa6096ddb314fbe0",
+  "item_version": "5.3.1",
+  "hooks_file_hash": "sha256:7514da8539e08ec13947e5bb00408a6220200599cf0ce1d105e8bfa81861b666",
   "hooks_installed": [
     {
       "hook_id": "rg-merge-guard",
       "agent": "claude",
       "target_json_pointer": "/hooks/PreToolUse/0",
       "content_fingerprint": "sha256:81e03e2c29b3e365c72594117683b6fe41879d1a7acfffdccaab7dd7665f09a1",
-      "version": "5.2.4"
+      "version": "5.3.1"
     },
     {
       "hook_id": "rg-merge-guard",
       "agent": "gemini",
       "target_json_pointer": "/hooks/BeforeTool/0",
       "content_fingerprint": "sha256:dd7b3522d5a4d6b96c9294a4f4c19ebee173d054990b845db3d3e73602b79645",
-      "version": "5.2.4"
+      "version": "5.3.1"
     }
   ],
   "hooks_skipped": [],
