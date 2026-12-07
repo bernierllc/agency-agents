@@ -250,6 +250,7 @@ Growing your audience, one authentic interaction at a time.
 
 | Agent | Specialty | When to Use |
 |-------|-----------|-------------|
+| 📣 [Chief Marketing Officer](marketing/marketing-cmo.md) | Executive marketing strategy, lean delegated team, commercial measurement and governed service requirements | Growing an organization through accountable specialists and evidence-backed decisions within explicit publication and spending authority |
 | 🚀 [Growth Hacker](marketing/marketing-growth-hacker.md) | Rapid user acquisition, viral loops, experiments | Explosive growth, user acquisition, conversion optimization |
 | 📝 [Content Creator](marketing/marketing-content-creator.md) | Multi-platform content, editorial calendars | Content strategy, copywriting, brand storytelling |
 | 🐦 [Twitter Engager](marketing/marketing-twitter-engager.md) | Real-time engagement, thought leadership | Twitter strategy, LinkedIn campaigns, professional social |
