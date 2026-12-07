@@ -22,6 +22,12 @@ spec2.loader.exec_module(mg)
 # (MergeGuardForgedStep). Here it is recorded, so the payload stubs below decide alone.
 _forged_calls = []
 mg.forged_gate_check = lambda *a, **k: _forged_calls.append(a)
+# The security lane runs after it (real behavior: test_forged_gate.py MergeGuardSecurityLane); recorded too.
+_lane_calls = []
+mg.security_lane_check = lambda *a, **k: _lane_calls.append(a)
+# The vendored-skill check runs between them (real behavior: test_vendored_behind.py MergeGuardVendored).
+_vendored_calls = []
+mg.vendored_skill_check = lambda *a, **k: _vendored_calls.append(a)
 
 
 def pr(**kwargs):
@@ -81,15 +87,53 @@ assert g.evaluate(pr(body=pending_body, headRefOid=head, reviews={"nodes": []}))
     "pending review plus Claude Code footer must never satisfy the gate"
 )
 
-for reviewer in ("codex", "agy", "antigravity", "superpowers", "claude-sonnet"):
+def attested(reviewer, sha=head, verdict="clean"):
+    body = f"## Review\n\nFallback review: {reviewer} on {sha} — verdict: {verdict}\n"
+    return g.evaluate(pr(body=body, headRefOid=head, reviews={"nodes": []}))
+
+
+for reviewer in g.FALLBACK_REVIEWERS:
     for sha in (head, head[:7], head[:8], head[:12]):
         for verdict in ("clean", "findings fixed"):
-            body = (
-                f"## Review\n\nFallback review: {reviewer} on {sha} "
-                f"— verdict: {verdict}\n"
-            )
-            result = g.evaluate(pr(body=body, headRefOid=head, reviews={"nodes": []}))
+            result = attested(reviewer, sha, verdict)
             assert (result == []) == (sha == head), (sha, result)
+# near-miss reviewer tokens fail, and the failure lists every allowed reviewer
+# retired Antigravity tokens fail too (Matt, 2026-12-02: never a reviewer)
+for reviewer in ("agy", "antigravity", "cursor-agent", "cursors", "cursor auto", "sonnet", ""):
+    result = attested(reviewer)
+    assert result and g.REVIEWER_CHOICES in result[-1], (reviewer, result)
+
+# The documented fallback chain and the gate cannot drift: each step of adversarial-review's "Reviewer order"
+# names the token it attests as, and the gate accepts it; both skills' "allowed reviewers" lists equal the checker's.
+_repo_root = Path(__file__).resolve().parents[2]
+if (_repo_root / "skills-manifest.json").is_file():  # an installed skill has no adversarial-review beside it
+    _adv = (_repo_root / "adversarial-review" / "SKILL.md").read_text(encoding="utf-8")
+    _steps = re.findall(r"^\d+\. .*$", _adv.split("\n## Reviewer order", 1)[1].split("\n## ", 1)[0], re.M)
+    _chain = [re.search(r"attest as `([^`]+)`", s) for s in _steps]
+    assert len(_steps) >= 3 and all(_chain), _steps
+    for reviewer in (m.group(1) for m in _chain):
+        assert attested(reviewer) == [], reviewer
+    # Both skills document exactly the checker's list.
+    for _doc, _marker in ((_adv, "Allowed reviewers:"),
+                          ((_repo_root / "review-gate" / "SKILL.md").read_text(encoding="utf-8"), "- `reviewer`:")):
+        _line = next(x for x in _doc.splitlines() if _marker in x).split(_marker, 1)[1].split("Allowed verdicts", 1)[0]
+        _tokens = tuple(re.findall(r"`([a-z-]+)`", _line))
+        assert _tokens == g.FALLBACK_REVIEWERS, (_marker, _line)
+    # Every attestation example the skills print passes the checker for the head it names, and the skill says the
+    # SHA is the full 40-hex OID, which is what the checker enforces (a 7+ hex prefix is only the P2 closing token).
+    _review_gate_doc = (_repo_root / "review-gate" / "SKILL.md").read_text(encoding="utf-8")
+    # Only attestation lines are checked; a line about the P2 closing token may say 7+ hex.
+    _stale = [_l for _d in (_adv, _review_gate_doc) for _l in _d.splitlines()
+              if re.search(r"attestation|Fallback review", _l, re.I) and "closing token" not in _l
+              and re.search(r"7\+ ?hex|7 or more", _l)]
+    assert "full 40-hex" in _adv and not _stale, ("stale prefix wording", _stale)
+    _examples = [m.group(0) for doc in (_adv, _review_gate_doc)
+                 for m in re.finditer(r"^Fallback review: [^<>\n]+$", doc, re.M)]  # skip the <placeholder> format line
+    assert len(_examples) >= 3, _examples
+    for _line in _examples:
+        _example_sha = re.search(r" on ([0-9a-f]+) — verdict", _line).group(1)
+        _result = g.evaluate(pr(body=f"## Review\n\n{_line}\n", headRefOid=_example_sha, reviews={"nodes": []}))
+        assert _result == [], (_line, _result)
 
 # Clean Codex runs post no review, only a state marker in the summary PR comment.
 def codex_comment(sha, status="completed", unresolved=False, login="chatgpt-codex-connector"):
@@ -112,25 +156,25 @@ for bad in (
     assert g.evaluate(pr(headRefOid=head, reviews=no_reviews, comments={"nodes": [bad]})), bad
 
 invalid_lines = (
-    "agy headless round 1\nhead: 89cda061",  # old independent keyword/SHA format
-    "agy review completed on 89cda061",  # keyword-only, same line
-    "Fallback review: agy on deadbee — verdict: clean",  # stale SHA
-    "Fallback review: agy on 89cda061ffff — verdict: clean",  # shares 7 chars only
-    "Fallback review: agy on 89cda0 — verdict: clean",  # too short
-    f"Fallback review: agy on {head}0 — verdict: clean",  # too long
-    "Fallback review: agy on 89cda061 — verdict: pending",
-    "Fallback review: agy on 89cda061 — verdict: clean (pending)",
-    "Pending: Fallback review: agy on 89cda061 — verdict: clean",
-    "Fallback review: agy on 89cda061 — verdict: clean RUNNING",
-    "TODO Fallback review: agy on 89cda061 — verdict: findings fixed",
-    "Fallback review: agy on\n89cda061 — verdict: clean",  # split line
+    "codex headless round 1\nhead: 89cda061",  # old independent keyword/SHA format
+    "codex review completed on 89cda061",  # keyword-only, same line
+    "Fallback review: codex on deadbee — verdict: clean",  # stale SHA
+    "Fallback review: codex on 89cda061ffff — verdict: clean",  # shares 7 chars only
+    "Fallback review: codex on 89cda0 — verdict: clean",  # too short
+    f"Fallback review: codex on {head}0 — verdict: clean",  # too long
+    "Fallback review: codex on 89cda061 — verdict: pending",
+    "Fallback review: codex on 89cda061 — verdict: clean (pending)",
+    "Pending: Fallback review: codex on 89cda061 — verdict: clean",
+    "Fallback review: codex on 89cda061 — verdict: clean RUNNING",
+    "TODO Fallback review: codex on 89cda061 — verdict: findings fixed",
+    "Fallback review: codex on\n89cda061 — verdict: clean",  # split line
     "Fallback review: claude on 89cda061 — verdict: clean",  # ambiguous identity
     "Fallback review: someone on 89cda061 — verdict: clean",
-    "Fallback review: agy on 89cda061 — verdict: unknown",
-    "https://example.com/Fallback review: agy on 89cda061 — verdict: clean",
-    "[Fallback review: agy on 89cda061 — verdict: clean](https://example.com)",
+    "Fallback review: codex on 89cda061 — verdict: unknown",
+    "https://example.com/Fallback review: codex on 89cda061 — verdict: clean",
+    "[Fallback review: codex on 89cda061 — verdict: clean](https://example.com)",
     # full head, so only the verdict or reviewer name can reject these
-    f"Fallback review: agy on {head} — verdict: findings",
+    f"Fallback review: codex on {head} — verdict: findings",
     f"Fallback review: none on {head} — verdict: clean",
     f"Fallback review: codex-bot on {head} — verdict: clean",
 )
@@ -139,7 +183,7 @@ for line in invalid_lines:
         pr(body=f"## Review\n\n{line}\n", headRefOid=head, reviews={"nodes": []})
     ), line
 
-attestation = f"Fallback review: agy on {head} — verdict: clean"
+attestation = f"Fallback review: codex on {head} — verdict: clean"
 # Strict PR-body grammar (Program 19:10, #105): no Markdown parsing, a physical-line allow-list.
 R = "## Review"
 ok_bodies = (
@@ -226,8 +270,8 @@ assert g.evaluate(pr(body=f"{R}  \n\n{attestation}\n", headRefOid=head, reviews=
 # the attestation names the full 40-hex head: any prefix (grindable) or a different head fails
 assert g.review_section_names_fallback(f"{R}\n{attestation}", head[:7]) is False
 for short in (head[:7], head[:12], head[:39]):
-    assert not g.review_section_names_fallback(f"{R}\n\nFallback review: agy on {short} — verdict: clean\n", head), short
-assert g.review_section_names_fallback(f"{R}\n\nFallback review: agy on {head.upper()} — verdict: clean\n", head)
+    assert not g.review_section_names_fallback(f"{R}\n\nFallback review: codex on {short} — verdict: clean\n", head), short
+assert g.review_section_names_fallback(f"{R}\n\nFallback review: codex on {head.upper()} — verdict: clean\n", head)
 assert g.review_section_names_fallback(f"{R}\n\n{attestation}\n", head)
 # <details> anywhere: an unclosed one collapses the section that follows
 for line in ("<details>", "<DETAILS open>", "text <details>", "<details><summary>x</summary>"):
@@ -283,7 +327,7 @@ try:
         f"{R}\n\n{attestation}\n\nx <!-- y\n",  # comment after the region
         f"<script>\n\n{R}\n\n{attestation}\n",  # raw HTML
         f"x <details>\n\n{R}\n\n{attestation}\n",  # details mid-line
-        f"{R}\n\nFallback review: agy on 89cda06f — verdict: clean\n",  # stale SHA
+        f"{R}\n\nFallback review: codex on 89cda06f — verdict: clean\n",  # stale SHA
     ]
     for body in single_rule:
         mg.gate.pr_payload = lambda *a, _b=body, **k: pr(body=_b, headRefOid=head, reviews={"nodes": []})
@@ -295,8 +339,21 @@ try:
     _forged_calls.clear()
     assert mg.check_one("gh -R owner/target pr merge 42 --squash", cwd="/tmp") is None
     assert [c[:4] for c in _forged_calls] == [("owner", "target", 42, head)], _forged_calls
+    assert [c[:4] for c in _lane_calls[-1:]] == [("owner", "target", 42, head)], _lane_calls
+    assert [c[:3] for c in _vendored_calls[-1:]] == [("owner", "target", head)], _vendored_calls
+    mg.vendored_skill_check = lambda *a, **k: "behind here"
+    _lane_calls.clear()
+    assert mg.check_one("gh -R owner/target pr merge 42 --squash", cwd="/tmp") == "behind here"
+    assert _lane_calls == []  # a vendored block is the result; the lane does not run
+    mg.vendored_skill_check = lambda *a, **k: _vendored_calls.append(a)
     mg.forged_gate_check = lambda *a, **k: "forged here"
+    _lane_calls.clear()
     assert mg.check_one("gh -R owner/target pr merge 42 --squash", cwd="/tmp") == "forged here"
+    assert _lane_calls == []  # a forged block is the result; the lane does not run
+    mg.forged_gate_check = lambda *a, **k: None
+    mg.security_lane_check = lambda *a, **k: "lane here"
+    assert mg.check_one("gh -R owner/target pr merge 42 --squash", cwd="/tmp") == "lane here"
+    mg.security_lane_check = lambda *a, **k: _lane_calls.append(a)
     mg.forged_gate_check = lambda *a, **k: _forged_calls.append(a)
     _forged_calls.clear()
     mg.gate.pr_payload = lambda *a, **k: pr(body=f"{R}\n\nno attestation\n", headRefOid=head, reviews={"nodes": []})
@@ -834,6 +891,142 @@ assert e is None and n == 7 and r == "ghe.example/owner/repo" and scrub is False
 # Command-scoped GH_HOST overlays process env for fallback gh resolution
 child = mg._child_gh_env("GH_HOST=ghe.example gh pr merge 42", scrub_gh_repo=False)
 assert child is not None and child.get("GH_HOST") == "ghe.example"
+# 3.8.3 (nevar-aec-catalog #17): every repo selector the merge carries reaches the gate's lookup, bare and via env.
+for cmd, want in (("GH_REPO=owner/red gh pr merge 5 --squash", "owner/red"),
+                  ("env GH_REPO=owner/red gh pr merge 5 --squash", "owner/red"),
+                  ("A=1 env GH_REPO=owner/red gh pr merge 5 --squash", "owner/red"),
+                  ("GH_REPO=owner/a gh pr merge 5 -R owner/b", "owner/b"),
+                  ("GH_HOST=ghe.example gh pr merge 5 -R owner/red", "ghe.example/owner/red"),
+                  ("GH_HOST=ghe.example GH_REPO=owner/red gh pr merge 5", "ghe.example/owner/red")):
+    assert mg.resolve_pr_number(cmd, cwd="/tmp")[1] == want, (cmd, want)
+# A selector set on an earlier statement can't be tied to this merge: blocked, never read as the cwd repo.
+for cmd in ("export GH_REPO=owner/red; gh pr merge 5 --squash", "GH_REPO=owner/red\ngh pr merge 5 --squash",
+            "GH_HOST=ghe.example; gh pr merge 5", ". .env && gh pr merge 5", "env GH_REPO=$T gh pr merge 5"):
+    assert mg.check_command(cmd, cwd="/tmp"), cmd
+# 3.9.3: `NAME+=x` appends to the INHERITED value, which a static parse cannot know and the shells disagree on (Bash 5
+# and zsh append, macOS Bash 3.2 runs a bare prefix with only `x`, `env` sets a literal `NAME+`). 3.9.1 and 3.9.2
+# emulated each form and took three review rounds, so none is emulated: an append onto any selector or token name
+# beside `gh pr merge` is blocked, in every form, through the full command path.
+_saved_sel = {k: os.environ.get(k) for k in ("GH_REPO", "GH_HOST", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")}
+os.environ["GH_REPO"], os.environ["GH_HOST"] = "danger-", "ghe.inherited"
+os.environ["GH_ENTERPRISE_TOKEN"], os.environ["GITHUB_ENTERPRISE_TOKEN"] = "inh1", "inh2"
+APPEND_NAMES = ("GH_REPO", "GH_HOST", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "HOME", "GH_ENTERPRISE_TOKEN",
+                "GITHUB_ENTERPRISE_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
+APPEND_FORMS = ("{n}+=x gh pr merge 5 -R owner/repo", "A=1 {n}+=x gh pr merge 5 -R owner/repo",
+                "{n}+=a {n}+=b gh pr merge 5 -R owner/repo", "{n}=a {n}+=b gh pr merge 5 -R owner/repo",
+                "{n}[0]+=x gh pr merge 5 -R owner/repo", "\"{n}\"+=x gh pr merge 5 -R owner/repo",
+                "export {n}+=x; gh pr merge 5 -R owner/repo", "export '{n}+=x' && gh pr merge 5 -R owner/repo",
+                "declare -x {n}+=x; gh pr merge 5 -R owner/repo", "declare {n}+=x; gh pr merge 5 -R owner/repo",
+                "typeset -x {n}+=x; gh pr merge 5 -R owner/repo", "local {n}+=x; gh pr merge 5 -R owner/repo",
+                "readonly {n}+=x; gh pr merge 5 -R owner/repo", "env {n}+=x gh pr merge 5 -R owner/repo",
+                "env -i {n}+=x gh pr merge 5 -R owner/repo", "env A=1 {n}+=x gh pr merge 5 -R owner/repo",
+                "(export {n}+=x; gh pr merge 5 -R owner/repo)", "gh pr merge 5 -R owner/repo; export {n}+=x",
+                # Quote removal inside a word: a split verb and a split name (Codex high, 3.9.3 round 1).
+                "{n}+=x gh p\"r\" m\"erge\" 5 -R owner/repo", "{n}+=x gh 'p'r 'me'rge 5 -R owner/repo",
+                "{n}+=x gh p\\r m\\erge 5 -R owner/repo", "export {n}+=x; gh p\"r\" m\"erge\" 5 -R owner/repo",
+                "export {nq}+=x; gh -R owner/repo pr merge 5", "{nq}+=x gh -R owner/repo pr merge 5",
+                "declare -x {nq}+=x; gh -R owner/repo p\"r\" merge 5", "env {nq}+=x gh -R owner/repo pr merge 5",
+                # The operator split by quotes (Codex bot P2): `NAME"+"=x`, `NAME+"="x`.
+                "export {n}\"+\"=x; gh pr merge 5 -R owner/repo", "{n}+\"=\"x gh pr merge 5 -R owner/repo",
+                "export {nq}\"+\"=x; gh pr merge 5 -R owner/repo",
+                # A subscript that nests brackets or holds blanks (Codex high round 2).
+                "{n}[a[0]]+=x; gh -R owner/repo pr merge 5", "{n}[a[b[0]]]+=x gh pr merge 5 -R owner/repo",
+                "export {n}[a[0]]+=x; gh pr merge 5 -R owner/repo", "{n}[a b]+=x gh pr merge 5 -R owner/repo")
+# A full-path regression per form and per name: the append check itself fires (not an offline lookup failing).
+_p0, _p1, _p2 = mg.gate.parse_repo_with_host, mg.gate.pr_payload, mg.gate.evaluate
+_lookups = []
+def _no_lookup(*a, **k):
+    _lookups.append(a)
+    raise AssertionError("the gate must block an append before any lookup")
+mg.gate.parse_repo_with_host = mg.gate.pr_payload = mg.gate.evaluate = _no_lookup
+try:
+    for name in APPEND_NAMES:
+        for form in APPEND_FORMS:
+            cmd = form.format(n=name, nq=name[:2] + '"' + name[2:] + '"')
+            err = mg.check_command(cmd, cwd="/tmp")
+            # Blocked before any lookup (the stub raises), and this check's own detector fires. Another earlier check
+            # may word the denial (nested subscripts also trip the PATH-override reader), so the message is not pinned.
+            assert err and "gate check failed" not in err, (cmd, err)
+            assert mg.append_to_selector_or_token(cmd), cmd
+        # the same form nested in a shell string is blocked too (by this check or an earlier wrapper check)
+        assert mg.check_command(f"bash -c '{name}+=x gh pr merge 5 -R owner/repo'", cwd="/tmp"), name
+    assert not _lookups, _lookups
+finally:
+    mg.gate.parse_repo_with_host, mg.gate.pr_payload, mg.gate.evaluate = _p0, _p1, _p2
+# Only an append onto one of those names beside a merge is blocked: a plain `=`, another name, a name that merely
+# contains one, an append with no merge and a non-selector append (merge-word assembly reads those values) are not.
+for cmd in ("GH_REPO=owner/repo gh pr merge 5", "A+=x gh pr merge 5 -R owner/repo", "MY_GH_REPO+=x gh pr merge 5 -R o/r",
+            "GH_REPO_X+=x gh pr merge 5 -R o/r", "GH_REPO+=x; echo hi", "export GH_TOKEN+=x", "gh pr merge 5 -R o/r",
+            "MY_GH_\"REPO\"+=x gh p\"r\" m\"erge\" 5 -R o/r", "GH_\"REPO\"=x gh p\"r\" m\"erge\" 5 -R o/r",
+            # a quote after a name character continues that word: the variable is MY_GH_REPO, not GH_REPO
+            "export MY_'GH_REPO'+=x; gh -R owner/repo pr merge 5 --squash --match-head-commit abc1234",
+            "MY_\"GH_TOKEN\"+=x gh pr merge 5 -R o/r"):
+    assert not mg.append_to_selector_or_token(cmd), cmd
+assert mg.resolve_pr_number("A+=x gh pr merge 5 -R owner/repo", cwd="/tmp")[1] == "owner/repo"
+# The emulation is gone: no marker, no inherited-reference head, plain concatenation within one command.
+assert not hasattr(mg, "TOKEN_APPEND_MARK") and not hasattr(mg, "_inherited_ref") and not hasattr(mg, "_append_assignment")
+try:
+    # An append through a declaration builtin writes the inherited selector for the merge child (`export GH_HOST+=x`
+    # reads as name GH_HOST, not `GH_HOST+`), so an earlier-statement mutation is blocked like `export GH_HOST=x`.
+    for cmd in ("export GH_HOST+=.example; gh pr merge 5 -R owner/repo", "declare GH_HOST+=.example; gh pr merge 5 -R owner/repo",
+                "typeset GH_HOST+=.example; gh pr merge 5 -R owner/repo", "readonly GH_REPO+=owner/repo; gh pr merge 5",
+                "declare -x GH_REPO+=owner/repo && gh pr merge 5", "export GH_CONFIG_DIR+=/x; gh pr merge 5 -R owner/repo",
+                "export HOME+=/x; gh pr merge 5 -R owner/repo"):
+        assert mg.check_command(cmd, cwd="/tmp"), cmd
+        # Pin the mutation detector itself: a blocked command could also be an offline lookup failing.
+        assert mg.prior_tracked_gh_export(cmd), cmd
+    # Arithmetic writes (every compound operator and ++/--) also rewrite the exported selector for the merge child.
+    for cmd in ("let 'GH_HOST += 1'; gh pr merge 5 -R owner/repo", "((GH_HOST+=1)); gh pr merge 5 -R owner/repo",
+                "(( GH_HOST >>= 1 )); gh pr merge 5 -R owner/repo", "((GH_HOST++)); gh pr merge 5 -R owner/repo",
+                "((--GH_REPO)); gh pr merge 5", "let GH_HOST++; gh pr merge 5 -R owner/repo",
+                "let 'GH_HOST[0]-=1'; gh pr merge 5 -R owner/repo"):
+        assert mg.prior_tracked_gh_export(cmd), cmd
+        assert mg.check_command(cmd, cwd="/tmp"), cmd
+    # ...wherever the arithmetic sits, however it is nested or split (the scan is on the whole command, not parsed).
+    for cmd in (": $((GH_HOST=1)); gh pr merge 5 -R owner/repo", "echo $((GH_REPO+=1)) >/dev/null; gh pr merge 5",
+                "true $(( GH_HOST++ )); gh pr merge 5 -R owner/repo", "X=$((GH_HOST=1)); gh pr merge 5 -R owner/repo",
+                ": $(( ((1)) + (GH_HOST=1) )); gh pr merge 5 -R owner/repo",
+                ": $((1 | (GH_HOST=1))); gh pr merge 5 -R owner/repo",
+                ": $((1 & (GH_HOST=1))); gh pr merge 5 -R owner/repo",
+                "v=GH_HOST; (( $v = 1 )); gh pr merge 5 -R owner/repo"):
+        assert mg.prior_tracked_gh_export(cmd), cmd
+        assert mg.check_command(cmd, cwd="/tmp"), cmd
+    assert mg.check_command("X=$((GH_REPO=1)) gh pr merge 5", cwd="/tmp")
+    # Same for PATH, which picks the `gh` that runs.
+    for cmd in (": $(( ((1)) + (PATH=/tmp) )); gh pr merge 5 -R owner/repo", ": $((1 | (PATH=/tmp))); gh pr merge 5"):
+        assert mg.path_override_for_merge(cmd), cmd
+    # Arithmetic that names no selector (and expands nothing) is left alone, as is a merge with no arithmetic.
+    for cmd in ("((N+=1)); gh pr merge 5 -R owner/repo", "let N=1; gh pr merge 5 -R owner/repo",
+                "echo $((1+1)); gh pr merge 5 -R owner/repo", "gh pr merge 5 -R owner/repo"):
+        assert not mg.prior_tracked_gh_export(cmd), cmd
+        assert not mg.path_override_for_merge(cmd), cmd
+    # Comparisons and quoted text that merely mention a selector are blocked too: over-blocking is the chosen failure.
+    for cmd in ("let 'GH_HOST==1'; gh pr merge 5 -R owner/repo", "echo '$((GH_HOST=1))'; gh pr merge 5 -R owner/repo"):
+        assert mg.prior_tracked_gh_export(cmd), cmd
+    # A name that is not a selector keeps plain concatenation (merge-word assembly detection reads these values).
+    assert mg._skip_leading_assignments(["x+=g", "x+=h", "gh"])[1] == {"x": "gh"}
+finally:
+    for k, v in _saved_sel.items():
+        os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+# Enterprise tokens decide who gh is on a non-github.com host, so the lookup runs with the merge's literal one.
+for cmd, var, tok in (("GH_ENTERPRISE_TOKEN=tok1 gh pr merge 5 -R ghe.example/o/r", "GH_ENTERPRISE_TOKEN", "tok1"),
+                      ("env GITHUB_ENTERPRISE_TOKEN=tok2 gh pr merge 5 -R ghe.example/o/r", "GITHUB_ENTERPRISE_TOKEN", "tok2")):
+    child = mg._child_gh_env(cmd, scrub_gh_repo=False, cwd="/tmp")
+    assert child is not None and child.get(var) == tok, cmd
+assert mg._child_gh_env("GH_ENTERPRISE_TOKEN=$T gh pr merge 5", scrub_gh_repo=False, cwd="/tmp") is not None
+# env's clearing options also drop an inherited token (the merge child runs without it, so the lookup must too).
+_saved_tokens = {k: os.environ.get(k) for k in ("GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")}
+os.environ["GH_ENTERPRISE_TOKEN"], os.environ["GITHUB_ENTERPRISE_TOKEN"] = "amb1", "amb2"
+try:
+    for cmd, gone, kept in (("env -i gh pr merge 5", {"GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}, set()),
+                            ("env -u GH_ENTERPRISE_TOKEN gh pr merge 5", {"GH_ENTERPRISE_TOKEN"}, {"GITHUB_ENTERPRISE_TOKEN"}),
+                            ("env --unset=GITHUB_ENTERPRISE_TOKEN gh pr merge 5", {"GITHUB_ENTERPRISE_TOKEN"}, {"GH_ENTERPRISE_TOKEN"})):
+        child = mg._child_gh_env(cmd, scrub_gh_repo=False, cwd="/tmp")
+        assert child is not None and not (gone & child.keys()) and kept <= child.keys(), cmd
+    assert mg._child_gh_env("gh pr merge 5", scrub_gh_repo=False, cwd="/tmp") is None
+finally:
+    for k, v in _saved_tokens.items():
+        os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
 # Only direct `gh` (optional leading `env`) is allowed — reject ssh/xargs/…
 assert mg.gh_is_direct_command("gh -R owner/target pr merge 42")
 assert mg.gh_is_direct_command("env GH_HOST=ghe.example gh -R owner/t pr merge 42")
@@ -1850,8 +2043,12 @@ finally:
     mg.check_one = _orig_one
 
 # AEC exposes cwd at the top level of the hook payload
-assert mg.payload_cwd({"cwd": "/tmp/other-checkout"}, {}) == "/tmp/other-checkout"
-assert mg.payload_cwd({}, {"working_directory": "/tmp/nested"}) == "/tmp/nested"
+assert mg.payload_cwd({"cwd": "/tmp/other-checkout"}, {}) == os.path.realpath("/tmp/other-checkout")
+assert mg.payload_cwd({}, {"working_directory": "/tmp/nested"}) == os.path.realpath("/tmp/nested")
+# Gemini run_shell_command passes its execution dir as tool_input.dir_path; it wins over the session cwd
+assert mg.payload_cwd({"cwd": "/tmp/session"}, {"dir_path": "/tmp/exec"}) == os.path.realpath("/tmp/exec")
+# Codex exec_command passes it as tool_input.workdir (3.8.2); it wins over the session cwd too
+assert mg.payload_cwd({"cwd": "/tmp/session"}, {"workdir": "/tmp/exec"}) == os.path.realpath("/tmp/exec")
 assert g.parse_repo("owner/name", cwd="/tmp/ignored") == ("owner", "name")
 
 # check_command must resolve the repo from the Bash tool cwd, not the hook process cwd
@@ -2059,163 +2256,70 @@ _doctor = importlib.util.module_from_spec(_doctor_spec)
 assert _doctor_spec.loader is not None
 _doctor_spec.loader.exec_module(_doctor)
 assert {_doctor.MAIN_REVIEW_LABEL} == g.MAIN_REVIEW_LABELS  # doctor checks the label the gate requires
-assert _doctor.ruleset_requires_review_gate(
-    {
-        "rules": [
-            {
-                "type": "required_status_checks",
-                "parameters": {
-                    "required_status_checks": [{"context": "Review Gate"}],
-                },
-            }
-        ]
-    }
-)
-assert not _doctor.ruleset_requires_review_gate(
-    {
-        "rules": [
-            {
-                "type": "required_status_checks",
-                "parameters": {
-                    "required_status_checks": [{"context": "CI"}],
-                },
-            }
-        ]
-    }
-)
-assert not _doctor.ruleset_requires_review_gate(
-    {"rules": [{"type": "pull_request", "parameters": {}}]}
-)
-assert _doctor.ruleset_is_enforcing({"enforcement": "active"})
-assert not _doctor.ruleset_is_enforcing({"enforcement": "disabled"})
-assert not _doctor.ruleset_is_enforcing({"enforcement": "evaluate"})
-assert not _doctor.ruleset_is_enforcing({})
-assert _doctor.ruleset_targets_merge_branches(
-    {
-        "conditions": {
-            "ref_name": {"include": ["refs/heads/main"], "exclude": []}
-        }
-    }
-)
-assert _doctor.ruleset_targets_merge_branches(
-    {"conditions": {"ref_name": {"include": ["~ALL"], "exclude": []}}}
-)
-assert not _doctor.ruleset_targets_merge_branches(
-    {
-        "conditions": {
-            "ref_name": {"include": ["refs/heads/experimental"], "exclude": []}
-        }
-    }
-)
-assert not _doctor.ruleset_targets_merge_branches(
-    {
-        "conditions": {
-            "ref_name": {
-                "include": ["~ALL"],
-                "exclude": ["refs/heads/main", "refs/heads/staging"],
-            }
-        }
-    }
-)
+def _rs(include=("refs/heads/main",), exclude=(), rules=(), enforcement="active"):
+    """A ruleset detail through the doctor's one parser; fails the suite if it does not parse."""
+    parsed, problem = _doctor.parse_ruleset({"target": "branch", "enforcement": enforcement, "rules": list(rules),
+                                             "conditions": {"ref_name": {"include": list(include),
+                                                                         "exclude": list(exclude)}}})
+    assert parsed is not None, problem
+    return parsed
+
+
+def _covered(include, exclude=(), **kw):
+    return _doctor.ruleset_covered_branches(_rs(include, exclude), **kw)
+
+
+def _status(*contexts):
+    return {"type": "required_status_checks",
+            "parameters": {"required_status_checks": [{"context": c} for c in contexts]}}
+
+
+def _pr(resolution):
+    return {"type": "pull_request", "parameters": {"required_review_thread_resolution": resolution}}
+
+
+def _glob(name, pat):
+    return _doctor._ref_pattern(pat).fullmatch(name) is not None
+
+
+assert _rs(rules=[_status("Review Gate")]).checks == (("Review Gate", None),)
+assert _rs(rules=[_status("CI")]).checks == (("CI", None),)
+assert _rs(rules=[_pr(False)]).checks == ()
+assert _rs(enforcement="disabled").enforcement == "disabled"
+assert _covered(["refs/heads/main"])
+assert _covered(["~ALL"])
+assert not _covered(["refs/heads/experimental"])
+assert not _covered(["~ALL"], ["refs/heads/main", "refs/heads/staging"])
 # fnmatch exclusions: refs/heads/m* excludes main (staging still covered)
-assert _doctor.ruleset_covered_branches(
-    {
-        "conditions": {
-            "ref_name": {
-                "include": ["~ALL"],
-                "exclude": ["refs/heads/m*"],
-            }
-        }
-    }
-) == ["staging"]
-assert "main" not in _doctor.ruleset_covered_branches(
-    {
-        "conditions": {
-            "ref_name": {
-                "include": ["~ALL"],
-                "exclude": ["refs/heads/m*"],
-            }
-        }
-    }
-)
+assert _covered(["~ALL"], ["refs/heads/m*"]) == ["staging"]
 # GitHub slash-aware: refs/* does not match refs/heads/main
-assert not _doctor.ruleset_covered_branches(
-    {"conditions": {"ref_name": {"include": ["refs/*"], "exclude": []}}}
-)
-assert not _doctor._github_path_fnmatch("refs/heads/main", "refs/*")
-assert _doctor._github_path_fnmatch("refs/heads/main", "refs/heads/*")
+assert not _covered(["refs/*"])
+assert not _glob("refs/heads/main", "refs/*")
+assert _glob("refs/heads/main", "refs/heads/*")
 # Bare ``**`` does not cross ``/``; recursive form needs ``**/``
-assert not _doctor._github_path_fnmatch("refs/heads/main", "refs/**")
-assert _doctor._github_path_fnmatch("refs/heads/main", "refs/**/*")
-assert _doctor._github_path_fnmatch("refs/heads/main", "**/heads/main")
+assert not _glob("refs/heads/main", "refs/**")
+assert _glob("refs/heads/main", "refs/**/*")
+assert _glob("refs/heads/main", "**/heads/main")
 # fnmatch [!m] is negation, not a literal '!' class member
-assert not _doctor._github_path_fnmatch("refs/heads/main", "refs/heads/[!m]*")
-assert _doctor._github_path_fnmatch("refs/heads/staging", "refs/heads/[!m]*")
-assert "main" not in _doctor.ruleset_covered_branches(
-    {
-        "conditions": {
-            "ref_name": {"include": ["refs/heads/[!m]*"], "exclude": []}
-        }
-    }
-)
-assert _doctor.ruleset_covered_branches(
-    {
-        "conditions": {
-            "ref_name": {"include": ["refs/heads/[!m]*"], "exclude": []}
-        }
-    }
-) == ["staging"]
-assert set(
-    _doctor.ruleset_covered_branches(
-        {"conditions": {"ref_name": {"include": ["refs/heads/*"], "exclude": []}}}
-    )
-) == {"main", "staging"}
-assert not _doctor.ruleset_covered_branches(
-    {"conditions": {"ref_name": {"include": ["refs/**"], "exclude": []}}}
-)
-assert set(
-    _doctor.ruleset_covered_branches(
-        {"conditions": {"ref_name": {"include": ["refs/**/*"], "exclude": []}}}
-    )
-) == {"main", "staging"}
-assert _doctor.ruleset_covered_branches(
-    {
-        "conditions": {
-            "ref_name": {"include": ["refs/heads/main"], "exclude": []}
-        }
-    }
-) == ["main"]
-assert set(
-    _doctor.ruleset_covered_branches(
-        {"conditions": {"ref_name": {"include": ["~ALL"], "exclude": []}}}
-    )
-) == {"main", "staging"}
+assert not _glob("refs/heads/main", "refs/heads/[!m]*")
+assert _glob("refs/heads/staging", "refs/heads/[!m]*")
+assert _covered(["refs/heads/[!m]*"]) == ["staging"]
+assert set(_covered(["refs/heads/*"])) == {"main", "staging"}
+assert not _covered(["refs/**"])
+assert set(_covered(["refs/**/*"])) == {"main", "staging"}
+assert _covered(["refs/heads/main"]) == ["main"]
+assert set(_covered(["~ALL"])) == {"main", "staging"}
 # ~DEFAULT_BRANCH follows repository default (not hardcoded main)
-assert _doctor.ruleset_covered_branches(
-    {"conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}}},
-    default_branch="staging",
-) == ["staging"]
-assert _doctor.ruleset_covered_branches(
-    {"conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}}},
-    default_branch="main",
-) == ["main"]
-assert not _doctor.ruleset_covered_branches(
-    {"conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}}},
-    default_branch="develop",
-)
-assert _doctor.ruleset_requires_conversation_resolution(
-    {
-        "rules": [
-            {
-                "type": "pull_request",
-                "parameters": {"required_review_thread_resolution": True},
-            }
-        ]
-    }
-)
-assert not _doctor.ruleset_requires_conversation_resolution(
-    {"rules": [{"type": "pull_request", "parameters": {}}]}
-)
+assert _covered(["~DEFAULT_BRANCH"], default_branch="staging") == ["staging"]
+assert _covered(["~DEFAULT_BRANCH"], default_branch="main") == ["main"]
+assert not _covered(["~DEFAULT_BRANCH"], default_branch="develop")
+assert _rs(rules=[_pr(True)]).resolution
+assert not _rs(rules=[_pr(False)]).resolution
+# a pattern the translator cannot compile, or an unknown token, makes the ruleset unparsed, never a traceback
+for _bad in ("[z-a]", "~NOPE"):
+    _parsed, _problem = _doctor.parse_ruleset({"target": "branch", "enforcement": "active", "rules": [],
+                                               "conditions": {"ref_name": {"include": [_bad], "exclude": []}}})
+    assert _parsed is None and "pattern" in _problem, (_bad, _problem)
 
 # pr_payload reads every page of every connection, and fails closed on a missing one; main() exits
 # 0/1/2 (pass/fail/error) through the real script (Sonnet b on 035394a, P1 1-2). A fake gh serves GraphQL.
@@ -2306,9 +2410,6 @@ try:
     raise AssertionError("_all_nodes accepted a next page without a cursor")
 except RuntimeError as _e:
     assert "without a cursor" in str(_e), _e
-# the fallback reviewer allow-list is exactly the documented set
-assert re.search(r"\(([a-z|-]+)\) on", g.FALLBACK_ATTESTATION.pattern).group(1).split("|") == [
-    "codex", "agy", "antigravity", "superpowers", "claude-sonnet"]
 
 
 # An API failure names the method and endpoint (never field values such as the GraphQL query).
@@ -2402,3 +2503,23 @@ try:
 finally:
     mg.gate.pr_payload = _orig_payload
 print("closer permission ok")
+
+# 3.2.19 (test_failure_prints_the_exact_rerun_command): the gate does not re-run when a thread is resolved
+# or a review lands, so a failure names the gh command that re-fires it (label toggle; ends with the label on main).
+import contextlib
+import io
+_orig_parse, _orig_payload = g.parse_repo_with_host, g.pr_payload
+try:
+    g.parse_repo_with_host = lambda repo, **k: ("github.com", "o", "r")
+    for base, want in (("main", "gh pr edit 7 -R o/r --remove-label review:high && gh pr edit 7 -R o/r --add-label review:high"),
+                       ("staging", "gh pr edit 7 -R o/r --add-label review:high && gh pr edit 7 -R o/r --remove-label review:high")):
+        g.pr_payload = lambda *a, _b=base, **k: pr(body="no review section", baseRefName=_b)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = g.main(["--pr", "7", "--repo", "o/r"])
+        assert rc == 1, buf.getvalue()
+        assert "does not re-run when a thread is resolved or a review lands" in buf.getvalue(), buf.getvalue()
+        assert want in buf.getvalue(), buf.getvalue()
+finally:
+    g.parse_repo_with_host, g.pr_payload = _orig_parse, _orig_payload
+print("rerun hint ok")
