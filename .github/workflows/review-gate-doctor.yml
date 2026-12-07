@@ -1,17 +1,18 @@
 # Review Gate doctor: optional, written by `install-workflow.py --doctor-job`. Installed from
 # bernierllc/claude-skills skill `review-gate`.
 #
-# Fails when this repo's review-gate.yml or a vendored scripts/ file is missing or differs from the
-# review-gate skill on claude-skills main (doctor-review-gate.py --strict), for example a checker
-# vendored before closer_permissions existed. A claude-skills release that changes a vendored file
-# therefore turns this job red on every PR until the repo re-runs install-workflow.py --force.
-# Label and ruleset checks stay warnings: the job has no token that can read rulesets.
+# Runs this repo's OWN vendored doctor (.claude/skills/review-gate, committed by `aec install skill
+# review-gate`) with --strict: fails when review-gate.yml or a vendored scripts/ file is missing or differs
+# from that copy of the skill. Nothing is cloned at run time, but since 5.0.0 the doctor reads the
+# upstream release's contentDigest, so a claude-skills release turns this job red until the repo
+# re-vendors (`aec install skill review-gate`). Label and ruleset checks stay warnings: the job has no
+# token that can read rulesets.
 #
 # NOT a required check. Making it one is the repo owner's branch-protection decision.
-# Cost: one ~10 s job per PR push (a shallow, blob-filtered clone of one directory plus a Python
-# run). Free on public repos; a private repo is billed 1 minute per run (per-job rounding).
-# No paths filter on purpose: drift comes from claude-skills, not from this PR's diff.
-# Safe on pull_request: the doctor only reads files (bytes and an AST parse); it never runs repo code.
+# Cost: one ~10 s job per PR push. Free on public repos; a private repo is billed 1 minute per run.
+# Trust boundary: this job runs Python from the PR's own head (the vendored doctor), so a PR can change what
+# the doctor does. That is acceptable only because the job has a read-only token and no secrets, and because
+# this check is advisory, not required. Never add a secret, a write permission or a required-check status here.
 name: Review Gate doctor
 
 on: pull_request
@@ -21,8 +22,18 @@ permissions:
 
 jobs:
   doctor:
+    # GitHub-hosted on purpose: this job runs the PR's own code, so it never shares CI_RUNNER's runner with the
+    # privileged gate and refresh jobs (a persistent self-hosted host would let a PR reach their credentials)
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - uses: actions/checkout@v4
-      - run: git clone -q --depth 1 --filter=blob:none --sparse https://github.com/bernierllc/claude-skills "$RUNNER_TEMP/cs" && git -C "$RUNNER_TEMP/cs" sparse-checkout set review-gate && python3 "$RUNNER_TEMP/cs/review-gate/scripts/doctor-review-gate.py" --strict
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          doctor=.claude/skills/review-gate/scripts/doctor-review-gate.py
+          if [ ! -f "$doctor" ]; then
+            echo "::error::$doctor is not committed. Vendor the skill with: aec install skill review-gate, then commit .claude/skills/review-gate"
+            exit 1
+          fi
+          python3 .claude/skills/review-gate/scripts/doctor-review-gate.py --strict
