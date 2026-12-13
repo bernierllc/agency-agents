@@ -35,9 +35,11 @@ STAMP_KEYS = ("reviewed_against", "reviewed_hash")
 # not a content change, so it never asks for a re-review.
 BOOKKEEPING = {"version", "author", "contributors", "source", "division", "color", "emoji", "vibe", *STAMP_KEYS}
 PREAMBLE = "\0preamble"  # lines before the first key
-NAMES_AN_AGENT = re.compile(r"name|description", re.I)  # in frontmatter YAML cannot parse
 # Line breaks YAML counts that str.split("\n") does not; key positions come from the parser, so they must agree.
 OTHER_LINE_BREAKS = re.compile(r"\r(?!$)|[\x85\u2028\u2029]")
+
+
+LINK = object()  # stands in for a .md symlink's content: agent definitions must be regular files
 
 
 class FrontmatterError(Exception):
@@ -160,13 +162,10 @@ def read_agent(text, source=None):
     if parts is None:
         return None
     where = f"{source}: " if source else ""
-    try:
-        data = load_yaml(parts[0], where)
-    except FrontmatterError:
-        if any(NAMES_AN_AGENT.search(line) for line in parts[0]) or \
-                {"name", "description"} & {k.value for k in top_keys(parts[0])}:
-            raise
-        return None  # not YAML and nothing like an agent: a Markdown rule at the top of a document, say
+    # Frontmatter YAML cannot read is never "not an agent": keys can be spelled with escapes and an error can stop
+    # the parser before them, so nothing about such text proves it is not one. A file that only looks like frontmatter
+    # goes in .agent-review-ignore.
+    data = load_yaml(parts[0], where)
     if not isinstance(data, dict) or "name" not in data or "description" not in data:
         return None
     for key in ("name", "description"):
@@ -183,17 +182,14 @@ def read_agent_or_none(text):
 
 
 def content_hash(agent):
-    """What a reviewer reviewed: every frontmatter line outside the bookkeeping fields and the body, exactly as written
-    (keys, spacing, comments, line endings; not the blank lines before the body, which agency-agents add-metadata.py
-    rewrites), plus every non-bookkeeping value as YAML reads it, so a bookkeeping line can never change what another
-    field means (an anchor, a merge, a line YAML reads as part of another value) without changing the hash."""
-    lines = [line for key, field in agent.fields.items() if key not in BOOKKEEPING for line in field]
-    body_lines = agent.body.split("\n")
-    while body_lines and not body_lines[0].strip():
-        body_lines.pop(0)
+    """What a reviewer reviewed, as the tools that load the agent read it: every non-bookkeeping frontmatter value as
+    YAML reads it (so quoting, folding, comments and key order do not count) and the body with CRLF read as LF (git
+    may convert line endings between the working tree and a commit) and without the blank lines before it (which
+    agency-agents add-metadata.py rewrites)."""
+    body = agent.body.replace("\r\n", "\n").lstrip("\n")
     # plain data only (check_subset): str, int, float, bool, None, dates, lists and dicts, so repr is stable
-    meaning = repr([(k, v) for k, v in agent.data.items() if k not in BOOKKEEPING])
-    digest = hashlib.sha256(json.dumps([lines, body_lines, meaning], ensure_ascii=False).encode()).hexdigest()
+    meaning = sorted((repr(k), repr(v)) for k, v in agent.data.items() if k not in BOOKKEEPING)
+    digest = hashlib.sha256(json.dumps([meaning, body], ensure_ascii=False).encode()).hexdigest()
     return "sha256:" + digest[:16]
 
 
@@ -284,41 +280,6 @@ def symlinks(rev):
     return {e.split("\t", 1)[1] for e in out.split("\0") if e.startswith("120000 ")}
 
 
-def resolve(rev, path, links):
-    """(the path a symlink chain at `rev` ends at, every link on the way), or (None, ...) when it leaves the repo or
-    loops. Components are followed in order, so `dirlink/..` is the parent of dirlink's target, as the filesystem has
-    it. Checks read the target as the file's content, as every tool that opens the link does."""
-    hops, done, todo = [path], [], path.split("/")
-    while todo:
-        part = todo.pop(0)
-        if part in ("", "."):
-            continue
-        if part == "..":
-            if not done:
-                return None, hops
-            done.pop()
-            continue
-        cur = "/".join(done + [part])
-        if cur not in links:
-            done.append(part)
-            continue
-        if len(hops) > 40:
-            return None, hops  # a loop
-        target = (blob(rev, cur) or b"").decode("utf-8", "replace")
-        if target.startswith("/"):
-            return None, hops
-        if cur != path:
-            hops.append(cur)
-        todo = target.split("/") + todo
-    real = "/".join(done)
-    return real, hops + ([real] if real != path else [])
-
-
-def read_at(rev, path, links):
-    real = resolve(rev, path, links)[0]
-    return None if real is None else blob(rev, real)
-
-
 def decode(data):
     """Text, or None for bytes that are not UTF-8 (such a file cannot be an agent definition)."""
     if data is None:
@@ -335,13 +296,10 @@ def merge_heads():
 
 
 def diffed_files(diff_args, rev, base, parents=()):
-    """(path, bytes at rev, [prior texts]) for each .md file whose content changed in `git diff diff_args`: added,
-    copied, modified or renamed, or a symlink whose target (or a link on the way) changed. Symlinks are read through to
-    their target. Priors are the file at base (None when added or there is no base) and in each extra merge parent."""
+    """(path, bytes at rev or LINK for a symlink, [prior texts]) for each .md file whose content changed in
+    `git diff diff_args`: added, copied, modified or renamed. Priors are the file at base (None when added or there is
+    no base) and in each extra merge parent."""
     links = symlinks(rev)
-    base_links = symlinks(base) if base is not None else set()
-    parent_links = [symlinks(p) for p in parents]
-    changed = set(p for p in git("diff", "--name-only", "-z", *diff_args).split("\0") if p)
     # T: a symlink or submodule replaced by a regular file (or back) is a content change too
     toks = git("diff", "--name-status", "-M", "-z", "--diff-filter=ACMRT", *diff_args).split("\0")
     entries, i = [], 0
@@ -354,21 +312,13 @@ def diffed_files(diff_args, rev, base, parents=()):
             i += 2
         if new.endswith(".md"):
             entries.append((new, old, status[0] == "A"))
-    listed = {new for new, _, _ in entries}
-    for link in sorted(links - listed):
-        if link.endswith(".md") and changed & set(resolve(rev, link, links)[1][1:]):
-            entries.append((link, link, False))
     out = []
     for new, old, added in entries:
-        real, _ = resolve(rev, new, links)
-        if real is None:
-            print(f"agent-definition-reviewer: skipped {new}: a symlink that leaves the repository", file=sys.stderr)
-            continue
-        text = blob(rev, real)
+        text = LINK if new in links else blob(rev, new)
         if text is None:
             die(f"cannot read {new} at {rev or 'the index'}")
-        priors = [None if added or base is None else decode(read_at(base, old, base_links))]
-        priors += [decode(read_at(p, new, pl)) for p, pl in zip(parents, parent_links)]
+        priors = [None if added or base is None else decode(blob(base, old))]  # a link's bytes are its target: not an agent
+        priors += [decode(blob(p, new)) for p in parents]
         out.append((new, text, priors))
     return out
 
@@ -391,7 +341,7 @@ def tree_files(paths, all_files, root):
         else:
             die(f"no such file or directory: {p}")
     # a tracked file deleted in the working tree is still listed by ls-files: there is nothing to check
-    return [(str(p), p.read_bytes(), []) for p in found if p.is_file()]
+    return [(str(p), LINK if p.is_symlink() else p.read_bytes(), []) for p in found if p.is_file() or p.is_symlink()]
 
 
 def parse_ignores(text):
@@ -430,6 +380,15 @@ def cmd_check(args):
     for path, text, priors in files:
         rel = path if diff_mode else Path(os.path.relpath(Path(path).resolve(), (root or Path.cwd()).resolve())).as_posix()
         if Path(path).name == "SKILL.md" or ignored(rel, patterns):
+            continue
+        if ".gemini" in Path(rel).parts:
+            print(f"agent-definition-reviewer: skipped {path}: Gemini CLI rejects frontmatter keys it does not know, "
+                  "so it cannot carry a stamp", file=sys.stderr)
+            continue
+        if text is LINK:
+            print(f"agent-definition-reviewer: {path}: a symlink; agent definitions must be regular files (list it in "
+                  f"{IGNORE_FILE} if it is not one)", file=sys.stderr)
+            rows.append((path, "malformed"))
             continue
         prior_agents = [a for a in map(read_agent_or_none, priors) if a]
         content, problem, broken = decode(text), None, False
@@ -479,7 +438,11 @@ def set_stamp(raw, agent, value, digest):
     lines = raw[len(bom):].split("\n")
     cr = "\r" if lines[0].endswith("\r") else ""
     end = next(i for i in range(1, len(lines)) if lines[i].rstrip() == "---")
-    new = {"reviewed_against": f"reviewed_against: {value}{cr}", "reviewed_hash": f"reviewed_hash: {digest}{cr}"}
+    keys = top_keys(lines[1:end])
+    # YAML allows a uniformly indented top-level mapping; the first key line's indent (not the key's column: `? name`)
+    first = lines[1 + keys[0].start_mark.line] if keys else ""
+    pad = first[:len(first) - len(first.lstrip(" "))]
+    new = {"reviewed_against": f"{pad}reviewed_against: {value}{cr}", "reviewed_hash": f"{pad}reviewed_hash: {digest}{cr}"}
     keep = []
     for key, field in agent.fields.items():
         keep += [new.pop(key), *field[1:]] if key in new and field else field
@@ -496,6 +459,10 @@ def cmd_stamp(args):
     for p in map(Path, args.paths):
         if not p.is_file():
             die(f"no such file: {p}")
+        if p.is_symlink():
+            die(f"{p} is a symlink; stamp the file it points to")
+        if ".gemini" in p.resolve().parts:
+            die(f"{p}: Gemini CLI rejects frontmatter keys it does not know, so it cannot carry a stamp")
         raw = p.read_bytes().decode("utf-8")  # bytes, so CRLF is not translated on the way in or out
         try:
             agent = read_agent(raw, str(p))
@@ -512,7 +479,7 @@ def cmd_stamp(args):
                 or after.data.get("reviewed_hash") != digest
                 or {k: v for k, v in after.data.items() if k not in STAMP_KEYS} != unstamped):
             die(f"{p}: stamping would change more than the stamp (a stamp value on several lines, a flow "
-                f"mapping, or a YAML document end `...`); fix the frontmatter by hand, then stamp")
+                f"mapping, a key spelled twice, or a YAML document end `...`); fix the frontmatter by hand, then stamp")
         p.write_bytes(stamped.encode("utf-8"))
         print(f"stamped    {p} ({value}, {digest})")
     return 0
