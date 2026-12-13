@@ -61,6 +61,8 @@ def check_cases():
         "comments on owned values": "---\n" + base + "version: 1.0.0 # bootstrap\ncontributors:\n  - helper # previous\n"
                                     "---\nbody\n",
         "body without a blank line": "---\n" + base + "---\nbody\n",
+        # YAML locates keys, so the quoted line is part of the description and a real `version` key is added
+        "owned key line inside a quoted description": "---\nname: N\ndescription: \"D\nversion: 1.0.0\nzz: y\"\n---\n",
     }
     for label, text in cases.items():
         out = rewrite(text)
@@ -81,9 +83,8 @@ def check_cases():
             failures.append(f"case {label}: accepted")
         except review.FrontmatterError:
             pass
-    # rewriting these owned lines would change another field, so the rewrite must refuse rather than write
-    for label, text in {"owned key line inside a quoted description": "---\nname: N\ndescription: \"D\nversion: 1.0.0\nzz: y\"\n---\n",
-                        "anchor on an owned value used elsewhere": "---\n" + base + "source: &s here\ntools: *s\n---\n"}.items():
+    # frontmatter the reviewer refuses (anchors could tie an owned value to another field) is never rewritten
+    for label, text in {"anchor on an owned value used elsewhere": "---\n" + base + "source: &s here\ntools: *s\n---\n"}.items():
         try:
             rewrite(text)
             failures.append(f"case {label}: rewritten")

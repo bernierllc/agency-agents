@@ -17,7 +17,6 @@ import fnmatch
 import hashlib
 import json
 import os
-import posixpath
 import re
 import subprocess
 import sys
@@ -36,10 +35,9 @@ STAMP_KEYS = ("reviewed_against", "reviewed_hash")
 # not a content change, so it never asks for a re-review.
 BOOKKEEPING = {"version", "author", "contributors", "source", "division", "color", "emoji", "vibe", *STAMP_KEYS}
 PREAMBLE = "\0preamble"  # lines before the first key
-# A top-level key line: plain, 'single-quoted' or "double-quoted" key, then `:` and a space or end of line. Used only
-# to find which lines to leave out of the hash and where the stamp lines are; what the file means comes from YAML.
-KEY_RE = re.compile(r"""^(?:"((?:[^"\\]|\\.)*)"|'((?:[^']|'')*)'|([A-Za-z0-9_][\w-]*))[ \t]*:(?:[ \t]+(.*))?$""")
 NAMES_AN_AGENT = re.compile(r"name|description", re.I)  # in frontmatter YAML cannot parse
+# Line breaks YAML counts that str.split("\n") does not; key positions come from the parser, so they must agree.
+OTHER_LINE_BREAKS = re.compile(r"\r(?!$)|[\x85\u2028\u2029]")
 
 
 class FrontmatterError(Exception):
@@ -60,7 +58,7 @@ def _mapping(loader, node, deep=False):
     seen = set()
     for key_node, _ in node.value:
         if key_node.tag == "tag:yaml.org,2002:merge":
-            continue  # `<<` merges may be overridden by explicit keys
+            raise FrontmatterError("merge keys (`<<`) are not supported in frontmatter")
         key = loader.construct_object(key_node, deep=True)
         try:
             if key in seen:
@@ -68,11 +66,20 @@ def _mapping(loader, node, deep=False):
             seen.add(key)
         except TypeError:
             pass  # an unhashable key; construct_mapping rejects it
-    loader.flatten_mapping(node)
     return loader.construct_mapping(node, deep=deep)
 
 
 _Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _mapping)
+
+
+def check_subset(text):
+    """Agent frontmatter is plain data. Anchors and aliases (shared, cyclic or exponentially expanding values) and
+    explicit tags (sets, binary, ...) are refused rather than modelled; no agent definition needs them."""
+    for event in yaml.parse(text, Loader=_Loader):
+        if isinstance(event, yaml.AliasEvent) or getattr(event, "anchor", None):
+            raise FrontmatterError("anchors and aliases (`&`, `*`) are not supported in frontmatter")
+        if getattr(event, "tag", None) is not None:
+            raise FrontmatterError(f"tags (`{event.tag}`) are not supported in frontmatter")
 
 
 VERSION_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:\.(\d+))?$")  # cache version: YYYY-MM-DD, or YYYY-MM-DD.N for a same-day change
@@ -103,35 +110,47 @@ def split_frontmatter(text):
     return None
 
 
-def key_of(m):
-    if m.group(1) is not None:
-        return m.group(1)  # escapes left as written: an escaped key is never taken for a bookkeeping key
-    if m.group(2) is not None:
-        return m.group(2).replace("''", "'")
-    return m.group(3)
-
-
-def parse_fields(fm_lines):
-    """Top-level keys, each with its `key:` line and every line up to the next column-zero key, exactly as written
-    (line endings kept). A later repeat of a key replaces it here; YAML parsing rejects repeated keys."""
-    fields, key = {PREAMBLE: []}, PREAMBLE
-    for line in fm_lines:
-        m = KEY_RE.match(line.removesuffix("\r"))
-        if m:
-            key = key_of(m)
-            fields[key] = []
-        fields[key].append(line)
-    return fields
+def yaml_text(fm_lines):
+    # every frontmatter line ends in a newline before `---`; without the last one a final block scalar reads differently
+    return "".join(line + "\n" for line in fm_lines)
 
 
 def load_yaml(fm_lines, where):
+    text = yaml_text(fm_lines)
     try:
-        # every frontmatter line ends in a newline before `---`; without the last one a final block scalar reads differently
-        return yaml.load("".join(line + "\n" for line in fm_lines), Loader=_Loader)
+        if any(OTHER_LINE_BREAKS.search(line) for line in fm_lines):
+            raise FrontmatterError("a line break other than LF or CRLF (bare CR, NEL, U+2028, U+2029)")
+        check_subset(text)
+        return yaml.load(text, Loader=_Loader)
     except yaml.YAMLError as exc:
         raise FrontmatterError(f"{where}frontmatter is not valid YAML: {' '.join(str(exc).split())}") from exc
+    except (ValueError, RecursionError) as exc:  # a scalar YAML cannot construct (2026-02-30), or nesting too deep
+        raise FrontmatterError(f"{where}frontmatter cannot be read: {exc}") from exc
     except FrontmatterError as exc:
         raise FrontmatterError(f"{where}{exc}") from exc
+
+
+def top_keys(fm_lines):
+    """The top-level mapping's key nodes as YAML parses them (escapes decoded), or [] when it is not a mapping."""
+    try:
+        node = yaml.compose(yaml_text(fm_lines), Loader=_Loader)
+    except (yaml.YAMLError, RecursionError):
+        return []
+    return [k for k, _ in node.value] if isinstance(node, yaml.MappingNode) else []
+
+
+def parse_fields(fm_lines):
+    """Top-level keys, each with the lines from its key to the next key, exactly as written (line endings kept).
+    Where each key starts comes from the YAML parser, so text inside a value can never pass for a key."""
+    fields, start = {PREAMBLE: None}, []
+    for k in top_keys(fm_lines):
+        fields[k.value] = None
+        start.append(k.start_mark.line)
+    start.append(len(fm_lines))
+    fields[PREAMBLE] = fm_lines[:start[0]]
+    for i, key in enumerate(list(fields)[1:]):
+        fields[key] = fm_lines[start[i]:start[i + 1]]  # empty for a later key on the same line (a flow mapping)
+    return fields
 
 
 def read_agent(text, source=None):
@@ -144,7 +163,8 @@ def read_agent(text, source=None):
     try:
         data = load_yaml(parts[0], where)
     except FrontmatterError:
-        if any(NAMES_AN_AGENT.search(line) for line in parts[0]):
+        if any(NAMES_AN_AGENT.search(line) for line in parts[0]) or \
+                {"name", "description"} & {k.value for k in top_keys(parts[0])}:
             raise
         return None  # not YAML and nothing like an agent: a Markdown rule at the top of a document, say
     if not isinstance(data, dict) or "name" not in data or "description" not in data:
@@ -171,6 +191,7 @@ def content_hash(agent):
     body_lines = agent.body.split("\n")
     while body_lines and not body_lines[0].strip():
         body_lines.pop(0)
+    # plain data only (check_subset): str, int, float, bool, None, dates, lists and dicts, so repr is stable
     meaning = repr([(k, v) for k, v in agent.data.items() if k not in BOOKKEEPING])
     digest = hashlib.sha256(json.dumps([lines, body_lines, meaning], ensure_ascii=False).encode()).hexdigest()
     return "sha256:" + digest[:16]
@@ -264,16 +285,33 @@ def symlinks(rev):
 
 
 def resolve(rev, path, links):
-    """(the path a repo-local symlink chain at `rev` ends at, every path on the way), or (None, ...) when it leaves the
-    repo or loops. Checks read the target as the file's content, as every tool that opens the link does."""
-    hops = [path]
-    while path in links:
-        target = (blob(rev, path) or b"").decode("utf-8", "replace")
-        path = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
-        if target.startswith("/") or path == ".." or path.startswith("../") or path in hops:
+    """(the path a symlink chain at `rev` ends at, every link on the way), or (None, ...) when it leaves the repo or
+    loops. Components are followed in order, so `dirlink/..` is the parent of dirlink's target, as the filesystem has
+    it. Checks read the target as the file's content, as every tool that opens the link does."""
+    hops, done, todo = [path], [], path.split("/")
+    while todo:
+        part = todo.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not done:
+                return None, hops
+            done.pop()
+            continue
+        cur = "/".join(done + [part])
+        if cur not in links:
+            done.append(part)
+            continue
+        if len(hops) > 40:
+            return None, hops  # a loop
+        target = (blob(rev, cur) or b"").decode("utf-8", "replace")
+        if target.startswith("/"):
             return None, hops
-        hops.append(path)
-    return path, hops
+        if cur != path:
+            hops.append(cur)
+        todo = target.split("/") + todo
+    real = "/".join(done)
+    return real, hops + ([real] if real != path else [])
 
 
 def read_at(rev, path, links):
@@ -433,19 +471,18 @@ def cmd_check(args):
     return 1
 
 
-def set_stamp(raw, value, digest):
-    """Replace each stamp key line where it is (or add it just before the closing ---), keeping the BOM, line endings
-    and every other line. cmd_stamp re-reads the result and refuses it unless only the stamp changed, so a stamp value
-    that runs onto more lines, or a key line that YAML reads as part of another value, is never written over."""
+def set_stamp(raw, agent, value, digest):
+    """Replace each stamp key line where YAML found it (or add it just before the closing ---), keeping the BOM, line
+    endings and every other line. cmd_stamp re-reads the result and refuses it unless only the stamp changed, so a
+    stamp value that runs onto more lines is never written over."""
     bom = "\ufeff" if raw.startswith("\ufeff") else ""
     lines = raw[len(bom):].split("\n")
     cr = "\r" if lines[0].endswith("\r") else ""
     end = next(i for i in range(1, len(lines)) if lines[i].rstrip() == "---")
     new = {"reviewed_against": f"reviewed_against: {value}{cr}", "reviewed_hash": f"reviewed_hash: {digest}{cr}"}
     keep = []
-    for line in lines[1:end]:
-        m = KEY_RE.match(line.removesuffix("\r"))
-        keep.append(new.pop(key_of(m)) if m and key_of(m) in new else line)
+    for key, field in agent.fields.items():
+        keep += [new.pop(key), *field[1:]] if key in new and field else field
     keep += new.values()
     return bom + "\n".join([lines[0], *keep, *lines[end:]])
 
@@ -467,15 +504,15 @@ def cmd_stamp(args):
         if agent is None:
             die(f"{p} is not an agent definition (needs frontmatter with name and description)")
         digest = content_hash(agent)
-        stamped = set_stamp(raw, value, digest)
+        stamped = set_stamp(raw, agent, value, digest)
         after = read_agent_or_none(stamped)
         unstamped = {k: v for k, v in agent.data.items() if k not in STAMP_KEYS}
         # never write a file the next check would read differently, or that changes anything but the stamp
         if (not after or content_hash(after) != digest or after.data.get("reviewed_against") != value
                 or after.data.get("reviewed_hash") != digest
                 or {k: v for k, v in after.data.items() if k not in STAMP_KEYS} != unstamped):
-            die(f"{p}: stamping would change more than the stamp (a stamp value on several lines, a stamp key line "
-                f"inside another value, or a YAML document end `...`); fix the frontmatter by hand, then stamp")
+            die(f"{p}: stamping would change more than the stamp (a stamp value on several lines, a flow "
+                f"mapping, or a YAML document end `...`); fix the frontmatter by hand, then stamp")
         p.write_bytes(stamped.encode("utf-8"))
         print(f"stamped    {p} ({value}, {digest})")
     return 0
