@@ -46,7 +46,7 @@ agent_review.py check --staged               # what the pre-commit hook runs
 agent_review.py check --since origin/main    # the same rule for a branch or PR (CI)
 agent_review.py check PATH ...               # files or directories
 agent_review.py check --all                  # every tracked or untracked, not ignored .md agent definition
-agent_review.py check --all --paths-only     # just the paths needing review, one per line
+agent_review.py check --all --paths-only     # just the paths needing review, one per line (-z: NUL-separated)
 agent_review.py stamp PATH ...               # after you reviewed and edited them
 agent_review.py cache                        # cache version and age; exit 1 when stale
 agent_review.py cache --checked [--changed]  # record a refresh (see Refresh)

@@ -297,13 +297,39 @@ def check_retry():
         after = run()
         cursor = (root / ".metadata-scan-cursor").read_text().strip() if (root / ".metadata-scan-cursor").exists() else ""
         head = git("rev-parse", "HEAD").decode().strip()
-    failures = []
-    if first.returncode != 1 or "engineering/engineering-x.md" not in first.stderr:
-        failures.append(f"retry: first run exit {first.returncode}: {first.stderr}")
-    if retry.returncode != 1 or "engineering/engineering-x.md" not in retry.stderr:
-        failures.append(f"retry: a retry before committing exited {retry.returncode}: {retry.stdout}{retry.stderr}")
-    if after.returncode != 0 or cursor != head:
-        failures.append(f"retry: after committing exit {after.returncode}, cursor {cursor!r}: {after.stderr}")
+        failures = []
+        if first.returncode != 1 or "engineering/engineering-x.md" not in first.stderr:
+            failures.append(f"retry: first run exit {first.returncode}: {first.stderr}")
+        if retry.returncode != 1 or "engineering/engineering-x.md" not in retry.stderr:
+            failures.append(f"retry: a retry before committing exited {retry.returncode}: {retry.stdout}{retry.stderr}")
+        if after.returncode != 0 or cursor != head:
+            failures.append(f"retry: after committing exit {after.returncode}, cursor {cursor!r}: {after.stderr}")
+        # a staged agent not in HEAD, with nothing to rewrite, is not part of the push: it does not stop it
+        (root / ".metadata-scan-cursor").unlink()
+        (root / "engineering" / "engineering-y.md").write_text(
+            "---\nname: N\ndescription: D\nversion: 1.2.0\nauthor: alice\nsource: msitarzewski/agency-agents\n"
+            "division: engineering\n---\nbody\n")
+        git("add", "engineering/engineering-y.md")
+        run()  # settles the new file's own metadata
+        staged = run()
+        if staged.returncode != 0:
+            failures.append(f"retry: a staged agent outside HEAD stopped the push: {staged.stderr}")
+        git("rm", "-q", "--cached", "engineering/engineering-y.md")
+        (root / "engineering" / "engineering-y.md").unlink()
+        if sys.platform == "darwin":  # a name committed decomposed before precomposition was enabled is found in HEAD
+            import unicodedata
+            git("config", "core.precomposeUnicode", "false")
+            nfd = unicodedata.normalize("NFD", "engineering/caf\u00e9.md")
+            (root / nfd).write_text((root / "engineering" / "engineering-x.md").read_text())
+            git("add", "-A")
+            git("commit", "-qnm", "decomposed")
+            git("config", "core.precomposeUnicode", "true")
+            run()  # contributors and version settle for the new file
+            git("commit", "-qnam", "metadata", "--allow-empty")
+            (root / ".metadata-scan-cursor").unlink(missing_ok=True)
+            spelled = run()
+            if spelled.returncode != 0:
+                failures.append(f"retry: a decomposed name with committed metadata stopped the push: {spelled.stderr}")
     return failures
 
 

@@ -512,17 +512,22 @@ def process_file(filepath, incremental_since=None):
 # ---------------------------------------------------------------------------
 
 def uncommitted(files):
-    """Scanned files whose owned metadata in the working tree differs from HEAD's copy. The push sends HEAD, so a
-    rewrite counts as done only once it is committed: a retry before then finds nothing to write but still stops."""
-    pending = []
+    """Scanned files in HEAD whose owned metadata in the working tree differs from HEAD's copy. The push sends HEAD,
+    so a rewrite counts as done only once it is committed: a retry before then finds nothing to write but still stops.
+    A file not in HEAD is not part of the push. HEAD's entry is found as the reviewer finds it (by its exact path, or
+    its one spelling in the other Unicode form) and read by object id: git precomposes a path it is given."""
+    head, pending = review.modes('HEAD'), []
     for filepath in files:
         rel = os.path.relpath(filepath, REPO_ROOT)
+        path = review.find(head, rel.replace(os.sep, '/'))
+        if path is None:
+            continue
         with open(filepath, 'r', encoding='utf-8', newline='') as f:
             here = parse_front_matter(f.read())
-        r = subprocess.run(['git', 'cat-file', 'blob', 'HEAD:' + rel], capture_output=True, cwd=REPO_ROOT)
+        text = review.decode(review.blob(head[0][path][1]))
         try:
-            there = parse_front_matter(r.stdout.decode('utf-8')) if r.returncode == 0 else None
-        except (review.FrontmatterError, UnicodeDecodeError):  # HEAD's copy is unreadable; the working tree's is fine
+            there = parse_front_matter(text) if text is not None else None
+        except review.FrontmatterError:  # HEAD's copy is unreadable; the working tree's is fine, so it differs
             there = None
         if (here and here[1]) != (there and there[1]):
             pending.append(rel)

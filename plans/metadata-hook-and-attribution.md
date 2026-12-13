@@ -37,7 +37,10 @@ who edited what from `git log -- <path>`.
 
 - (Done in #20.) The hook never commits. It runs the scan, and if any file changed it lists them and fails the
   push. The user commits and pushes again. Still to do: it checks the index against `HEAD` and the working tree against the index separately,
-  and it scans only when a ref update pushes `HEAD`.
+  and it scans only when a ref update pushes `HEAD`. The scan selects candidates from the working tree, so a file
+  deleted locally (staged or not) is never checked although `HEAD` still has it with stale metadata, and the push
+  passes (Codex round 17 on #20 reproduced it; main's hook did the same). Select candidates from `HEAD`'s tree, and
+  keep a path pending while its committed metadata needs a rewrite and its working copy is missing.
 - Install the hook with `git config core.hooksPath` or a launcher written to `git rev-parse --git-path hooks`, and
   refuse to install when the source and destination are the same file.
 - Attribute only commits that change an agent's review hash. Compare each commit with its own parents, follow

@@ -5,7 +5,7 @@ Finds agent definitions (Markdown with `name` and `description` frontmatter),
 says which need a review, stamps reviewed ones and reports the age of the
 guidance cache. The review itself is done by the agent following SKILL.md.
 
-  check [--staged | --since REF] [--all] [--paths-only] [PATH ...]
+  check [--staged | --since REF] [--all] [--paths-only [-z]] [PATH ...]
   stamp PATH ...
   cache [--checked [--changed]]
 
@@ -320,16 +320,27 @@ REGULAR = {"100644", "100755"}  # git modes of a regular file (120000 is a symli
 
 
 def modes(rev):
-    """{git's spelling of a path: (git mode, object id)} at `rev` ("" is the index, where an unmerged path is absent),
-    so a path matches its entry on every side whichever Unicode form each side committed."""
-    entries = {}
+    """({path as git lists it: (git mode, object id)}, {git's spelling: [those paths]}) at `rev` ("" is the index,
+    where an unmerged path is absent)."""
+    entries, spelled = {}, {}
     for e in (git("ls-files", "-s", "-z") if rev == "" else git("ls-tree", "-r", "-z", rev)).split("\0"):
         if e:
             head, path = e.split("\t", 1)
             f = head.split()  # ls-files: mode oid stage; ls-tree: mode type oid
             if rev != "" or f[2] == "0":
-                entries[git_spelling(path)] = (f[0], f[1] if rev == "" else f[2])
-    return entries
+                entries[path] = (f[0], f[1] if rev == "" else f[2])
+                spelled.setdefault(git_spelling(path), []).append(path)
+    return entries, spelled
+
+
+def find(side, path):
+    """The path's entry on a side of `modes()`: its own, else the one entry spelled the same (the name committed in
+    the other Unicode form); None when there is neither, or two entries share that spelling (never guessed)."""
+    entries, spelled = side
+    if path in entries:
+        return path
+    same = spelled.get(git_spelling(path), [])
+    return same[0] if len(same) == 1 else None
 
 
 def decode(data):
@@ -417,10 +428,10 @@ def diffed_files(diff_args, rev, base, parents=()):
     # an old side whose ignore file is invalid has no baseline: its files are checked as new (a repair commit passes)
     base_rules, parent_rules = (ignore_rules(base, False) if base else []), [ignore_rules(p, False) for p in parents]
     rules, here = ignore_rules(rev), modes(rev)
-    base_modes, parent_modes = (modes(base) if base else {}), [modes(p) for p in parents]
+    base_modes, parent_modes = (modes(base) if base else ({}, {})), [modes(p) for p in parents]
 
     def prior(side, r_rules, path):
-        mode, oid = side.get(git_spelling(path), (None, None))
+        mode, oid = side[0].get(find(side, path), (None, None))
         # never checked as an agent on that side: not a regular file there, or excluded by that side's own rules
         if r_rules is None or mode not in REGULAR or excluded(path, r_rules):
             return None
@@ -428,7 +439,7 @@ def diffed_files(diff_args, rev, base, parents=()):
 
     out = []
     for new, old, added in entries:
-        mode, oid = here.get(git_spelling(new), (None, None))
+        mode, oid = here[0].get(new, (None, None))
         if skipped(new, rules) or mode == "160000":  # never read what is not checked (a submodule is no file)
             continue
         if in_gemini(new):
@@ -437,7 +448,10 @@ def diffed_files(diff_args, rev, base, parents=()):
         if oid is None:
             die(f"cannot read {new} at {rev or 'the index'}")
         text = LINK if mode == "120000" else blob(oid)
-        priors = [None if added or base is None else prior(base_modes, base_rules, old)]
+        if added and base is not None:  # respelled in the other Unicode form: git reports a deletion and an addition
+            gone = find(base_modes, new)
+            old = gone if gone is not None and gone not in here[0] else None
+        priors = [None if old is None or base is None else prior(base_modes, base_rules, old)]
         priors += [prior(m, r, new) for m, r in zip(parent_modes, parent_rules)]
         out.append((new, text, priors, new))
     return out
@@ -516,7 +530,7 @@ def skipped(rel, patterns):
 def ignore_rules(rev, strict=True):
     """The ignore patterns at `rev` ("" is the index). An entry there that is not a regular UTF-8 file dies, or with
     strict=False returns None (that side has no usable rules)."""
-    entries = modes(rev)
+    entries, _ = modes(rev)
     mode, oid = entries.get(IGNORE_FILE, (None, None))
     where = rev or "the index"
     if (mode is not None and mode not in REGULAR) or any(p.startswith(IGNORE_FILE + "/") for p in entries):
@@ -623,7 +637,7 @@ def cmd_check(args):
     blocking = NEEDS_REVIEW_AT_COMMIT | {"malformed"} | (set() if diff_mode else {"outdated"})
     todo = [p for p, s in rows if s in blocking]
     if args.paths_only:
-        print("\n".join(todo))
+        sys.stdout.write("".join(p + "\0" for p in todo) if args.null else "".join(p + "\n" for p in todo))
         return 1 if todo else 0
     out = sys.stderr if args.staged else sys.stdout
     for path, status in rows:
@@ -682,7 +696,9 @@ def cmd_stamp(args):
                  "gemini": f"{given}: Gemini CLI rejects frontmatter keys it does not know, so it cannot carry a stamp",
                  "link": f"{given} is a symlink or inside a symlinked directory; stamp the file itself",
                  "missing": f"no such file: {given}"}[why])
-        raw = p.read_bytes().decode("utf-8")  # bytes, so CRLF is not translated on the way in or out
+        raw = decode(p.read_bytes())  # bytes, so CRLF is not translated on the way in or out
+        if raw is None:
+            die(f"{given} is not UTF-8, so it is not read as an agent definition")
         try:
             agent = read_agent(raw, given)
         except FrontmatterError as exc:
@@ -738,6 +754,7 @@ def main(argv=None):
     mode.add_argument("--since", metavar="REF", help="agent files whose content changed since the merge base with REF (CI); only unreviewed or changed ones fail")
     c.add_argument("--all", action="store_true", help="every tracked or untracked, not ignored .md file in this repo (every .md below . outside git)")
     c.add_argument("--paths-only", action="store_true", help="print only the paths that need a review")
+    c.add_argument("-z", dest="null", action="store_true", help="with --paths-only, end each path with NUL, not a newline")
     c.add_argument("paths", nargs="*")
     s = sub.add_parser("stamp", help="record that these definitions were reviewed against the current cache")
     s.add_argument("paths", nargs="+")
