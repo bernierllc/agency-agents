@@ -83,6 +83,14 @@ def check_cases():
             failures.append(f"case {label}: accepted")
         except review.FrontmatterError:
             pass
+    # values YAML would read as something other than text are quoted, so they read back as written
+    reserved = dict(version="1.0", author="No", contributors=["yes", "null", "~", "true"], source="null", division="1.0")
+    text = "---\n" + base + "---\nbody\n"
+    try:
+        if owned_values(rewrite(text, reserved)) != reserved:
+            failures.append("case reserved strings: read back changed")
+    except review.FrontmatterError as exc:
+        failures.append(f"case reserved strings: {exc}")
     # frontmatter the reviewer refuses (anchors could tie an owned value to another field) is never rewritten
     for label, text in {"anchor on an owned value used elsewhere": "---\n" + base + "source: &s here\ntools: *s\n---\n"}.items():
         try:

@@ -15,8 +15,10 @@ Usage:
 
 import os
 import re
+import stat
 import subprocess
 import sys
+import tempfile
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CURSOR_FILE = os.path.join(REPO_ROOT, '.metadata-scan-cursor')
@@ -25,6 +27,11 @@ SKIP_DIRS = {'examples', 'strategy', 'integrations', '.github', 'scripts'}
 SKIP_FILES = {'README.md', 'CLAUDE.md', 'SECURITY.md', 'CONTRIBUTING.md', 'CONTRIBUTING_zh-CN.md', 'LICENSE', 'EXECUTIVE-BRIEF.md', 'QUICKSTART.md'}
 
 # GitHub username mapping (git name -> GitHub handle where known)
+METADATA_COMMIT = 'chore: update agent metadata (pre-push hook)'  # the subject scripts/hooks/pre-push commits with
+# the hook's own metadata commits are not edits to an agent: counting them would credit the pusher and bump versions
+NOT_METADATA_COMMITS = ('--invert-grep', '--fixed-strings', f'--grep={METADATA_COMMIT}')
+EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
+
 GITHUB_HANDLES = {
     'Michael Sitarzewski': 'msitarzewski',
     'Matt Bernier': 'mattbernier',
@@ -113,8 +120,14 @@ def tracked_regular_md():
 def agent_files(paths):
     regular = tracked_regular_md()
     full = (os.path.join(REPO_ROOT, p) for p in paths if p in regular)
-    # isfile: tracked but deleted in the working tree is skipped; islink: replaced by a link since it was staged
-    return sorted(f for f in full if is_agent_file(f) and os.path.isfile(f) and not os.path.islink(f))
+    # isfile: tracked but deleted in the working tree is skipped; a link in any component (a file replaced by one, or
+    # a directory link) would send the write outside the tracked file
+    return sorted(f for f in full if is_agent_file(f) and os.path.isfile(f) and not through_link(f))
+
+
+def through_link(filepath):
+    parts = os.path.relpath(filepath, REPO_ROOT).split(os.sep)
+    return any(os.path.islink(os.path.join(REPO_ROOT, *parts[:i])) for i in range(1, len(parts) + 1))
 
 
 def get_changed_agent_files(since_sha):
@@ -167,7 +180,7 @@ def get_all_contributors(filepath):
     """Get all unique contributors to a file."""
     rel = os.path.relpath(filepath, REPO_ROOT)
     result = subprocess.run(
-        ['git', 'log', '--format=%an', '--', rel],
+        ['git', 'log', '--format=%an', *NOT_METADATA_COMMITS, '--', rel],
         capture_output=True, text=True, cwd=REPO_ROOT, check=True
     )
     names = result.stdout.strip().split('\n')
@@ -185,7 +198,7 @@ def get_contributors_since(filepath, since_sha):
     """Get contributors to a file since a given commit."""
     rel = os.path.relpath(filepath, REPO_ROOT)
     result = subprocess.run(
-        ['git', 'log', f'{since_sha}..HEAD', '--format=%an', '--', rel],
+        ['git', 'log', f'{since_sha}..HEAD', '--format=%an', *NOT_METADATA_COMMITS, '--', rel],
         capture_output=True, text=True, cwd=REPO_ROOT, check=True
     )
     names = result.stdout.strip().split('\n')
@@ -218,7 +231,7 @@ def derive_version_from_history(filepath):
     # Get commit SHAs oldest-first (reverse) that touched this file
     result = subprocess.run(
         # the pre-push hook's own metadata commits are not edits to the agent; counting them would bump on every run
-        ['git', 'log', '--format=%H', '--reverse', '--invert-grep', '--fixed-strings', f'--grep={METADATA_COMMIT}', '--', rel],
+        ['git', 'log', '--format=%H', '--reverse', *NOT_METADATA_COMMITS, '--', rel],
         capture_output=True, text=True, cwd=REPO_ROOT, check=True
     )
     shas = [s.strip() for s in result.stdout.strip().split('\n') if s.strip()]
@@ -228,10 +241,12 @@ def derive_version_from_history(filepath):
 
     major, minor, patch = 1, 0, 0
 
-    for i, sha in enumerate(shas[1:], 1):
+    for sha in shas[1:]:
+        parent = subprocess.run(['git', 'rev-parse', '--verify', '-q', f'{sha}^'], capture_output=True, text=True,
+                                cwd=REPO_ROOT).stdout.strip() or EMPTY_TREE  # a root commit diffs against nothing
         # Get the diff stat for this commit on this file
         stat_result = subprocess.run(
-            ['git', 'diff', '--numstat', f'{shas[i-1]}..{sha}', '--', rel],
+            ['git', 'diff', '--numstat', parent, sha, '--', rel],
             capture_output=True, text=True, cwd=REPO_ROOT, check=True
         )
         stat_line = stat_result.stdout.strip()
@@ -256,7 +271,7 @@ def derive_version_from_history(filepath):
 
         # Get the file size at the previous commit for percentage calculation
         size_result = subprocess.run(
-            ['git', 'show', f'{shas[i-1]}:{rel}'],
+            ['git', 'show', f'{parent}:{rel}'],
             capture_output=True, text=True, cwd=REPO_ROOT  # absent when that commit deleted the file: counts as 1 line
         )
         prev_lines = len(size_result.stdout.split('\n')) if size_result.stdout else 1
@@ -308,20 +323,17 @@ def to_github_handle(name):
 sys.path.insert(0, os.path.join(REPO_ROOT, '.claude', 'skills', 'agent-definition-reviewer', 'scripts'))
 import agent_review as review  # noqa: E402
 
-METADATA_COMMIT = 'chore: update agent metadata (pre-push hook)'  # the subject scripts/hooks/pre-push commits with
 OWNED_FIELDS = ('version', 'author', 'contributors', 'source', 'division')
 
 
 def yaml_scalar(text, plain=True):
-    """Write text as a one-line YAML scalar: plain when allowed and unambiguous, else double-quoted, else
-    single-quoted with apostrophes doubled (as scripts/convert.sh yaml_quote does)."""
-    if re.search(r'[\x00-\x1f\x7f]', text):
+    """Write text as a one-line YAML scalar that reads back as this string; PyYAML picks the style (plain only when
+    unambiguous). plain=False always quotes."""
+    out = review.yaml.safe_dump(text, default_style=None if plain else '"', width=float('inf'), allow_unicode=True)
+    out = out[:-len('\n...\n')] if out.endswith('\n...\n') else out[:-1]
+    if '\n' in out or re.search(r'[\x00-\x1f\x7f]', text):
         raise review.FrontmatterError(f"cannot write {text!r} as a one-line frontmatter value")
-    if plain and re.fullmatch(r'[A-Za-z0-9_.][\w.\-/ ]*', text) and not text.endswith(' '):
-        return text
-    if '"' not in text and '\\' not in text:
-        return f'"{text}"'
-    return "'" + text.replace("'", "''") + "'"
+    return out
 
 
 def parse_front_matter(content):
@@ -379,7 +391,13 @@ def build_content(content, agent, old, new):
 # File processing
 # ---------------------------------------------------------------------------
 
-def process_file(filepath, incremental_since=None):
+def was_agent_at(sha, filepath):
+    rel = os.path.relpath(filepath, REPO_ROOT).replace(os.sep, '/')
+    shown = subprocess.run(['git', 'show', f'{sha}:{rel}'], capture_output=True, cwd=REPO_ROOT)  # absent: added since
+    return shown.returncode == 0 and review.read_agent_or_none(shown.stdout.decode('utf-8', 'replace')) is not None
+
+
+def process_file(filepath, incremental_since=None, cursor_sha=None):
     """Add or update metadata on a single agent file. Returns True when it rewrote the file.
 
     If incremental_since is set, only merge in new contributors found
@@ -391,6 +409,8 @@ def process_file(filepath, incremental_since=None):
 
     parsed = parse_front_matter(content)
     if parsed is None:
+        if cursor_sha and was_agent_at(cursor_sha, filepath):
+            raise review.FrontmatterError(f"was an agent definition at {cursor_sha[:12]} and no longer reads as one")
         print(f"  SKIP (not an agent definition): {os.path.relpath(filepath, REPO_ROOT)}")
         return False
     agent, old = parsed
@@ -429,10 +449,15 @@ def process_file(filepath, incremental_since=None):
 
     # build (and verify) the whole file before touching it, then replace it in one step: a failure leaves it as it was
     new_content = build_content(content, agent, old, fm)
-    tmp = filepath + '.add-metadata.tmp'
-    with open(tmp, 'w', encoding='utf-8', newline='') as f:
-        f.write(new_content)
-    os.replace(tmp, filepath)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(filepath), prefix='.add-metadata.', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
+            f.write(new_content)
+        os.chmod(tmp, stat.S_IMODE(os.stat(filepath).st_mode))
+        os.replace(tmp, filepath)
+    except BaseException:
+        os.unlink(tmp)
+        raise
     return True
 
 
@@ -444,13 +469,13 @@ def cursor_is_commit(sha):
     return subprocess.run(['git', 'cat-file', '-e', f'{sha}^{{commit}}'], capture_output=True, cwd=REPO_ROOT).returncode == 0
 
 
-def process_all(files, mode_of):
+def process_all(files, mode_of, cursor_sha=None):
     """Process each file; return (updated count, errors). One bad file does not stop the others."""
     count, errors = 0, []
     for filepath in files:
         rel = os.path.relpath(filepath, REPO_ROOT)
         try:
-            if process_file(filepath, incremental_since=mode_of(filepath)):
+            if process_file(filepath, incremental_since=mode_of(filepath), cursor_sha=cursor_sha):
                 count += 1
                 print(f"  Updated: {rel}")
         except review.FrontmatterError as exc:
@@ -479,7 +504,7 @@ def main():
         # New files get a full scan, changed files get incremental
         new_files = set(get_new_agent_files(cursor_sha))
         files = sorted(set(get_changed_agent_files(cursor_sha)) | new_files)
-        count, errors = process_all(files, lambda f: None if f in new_files else cursor_sha)
+        count, errors = process_all(files, lambda f: None if f in new_files else cursor_sha, cursor_sha)
 
     if errors:
         # The cursor stays put so the next run retries these files.

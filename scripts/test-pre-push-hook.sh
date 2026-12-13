@@ -7,6 +7,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FIXTURE="$(mktemp -d "${TMPDIR:-/tmp}/agency-pre-push.XXXXXX")"
 trap 'rm -rf "$FIXTURE"' EXIT
 cd "$FIXTURE"
+exec < /dev/null  # the hook reads ref updates on stdin; each case below says what is pushed
 
 git init -q
 git config user.name "Test Author"
@@ -85,6 +86,43 @@ if $HOOK > out.log 2>&1; then echo "retry skipped the rejected edits" >&2; exit 
 [ "$(git show --name-only --format= HEAD)" = testing/testing-r.md ] || { echo "retry did not rescan" >&2; exit 1; }
 $HOOK > out.log 2>&1 || { cat out.log >&2; echo "second push failed" >&2; exit 1; }
 
+# 2d. A rewrite keeps the file's mode, leaves an unrelated temp-looking file alone, and leaves no temp file behind.
+printf -- '---\nname: X\ndescription: D\n---\nbody\n' > testing/testing-x.md
+chmod +x testing/testing-x.md
+echo mine > testing/testing-x.md.add-metadata.tmp
+git add testing/testing-x.md
+git commit -q -m "add agent x"
+if $HOOK > out.log 2>&1; then echo "hook let a push through without its metadata commit" >&2; exit 1; fi
+[ "$(git show --name-only --format= HEAD)" = testing/testing-x.md ] || { cat out.log >&2; echo "no metadata commit for x" >&2; exit 1; }
+git ls-files -s testing/testing-x.md | grep -q '^100755 ' || { echo "rewrite dropped the executable mode" >&2; exit 1; }
+[ "$(cat testing/testing-x.md.add-metadata.tmp)" = mine ] || { echo "rewrite clobbered an untracked file" >&2; exit 1; }
+rm testing/testing-x.md.add-metadata.tmp
+[ -z "$(find testing -name '.add-metadata.*')" ] || { echo "rewrite left a temp file" >&2; exit 1; }
+$HOOK > out.log 2>&1 || { cat out.log >&2; echo "second push failed" >&2; exit 1; }
+
+# 2e. An agent that stops reading as one (its closing --- deleted) stops the push and keeps the cursor.
+cursor="$(cat .metadata-scan-cursor)"
+printf -- '---\nname: X\ndescription: D\nbody\n' > testing/testing-x.md
+git commit -q -am "break agent x"
+if $HOOK > out.log 2>&1; then echo "hook pushed past an agent that no longer reads as one" >&2; exit 1; fi
+grep -q 'no longer reads as one' out.log
+[ "$(cat .metadata-scan-cursor)" = "$cursor" ] || { echo "cursor advanced past a broken agent" >&2; exit 1; }
+git rm -q testing/testing-x.md
+git commit -q -m "drop agent x"
+$HOOK > out.log 2>&1 || { cat out.log >&2; echo "push after dropping x failed" >&2; exit 1; }
+
+# 2f. Pushing a ref other than the checked-out commit is refused (the scan only reads HEAD); deletions are fine.
+zero=0000000000000000000000000000000000000000
+if $HOOK > out.log 2>&1 <<EOF
+refs/heads/other $(git rev-parse HEAD~1) refs/heads/other $zero
+EOF
+then echo "hook pushed a ref it did not scan" >&2; exit 1; fi
+grep -q 'not the checked-out commit' out.log
+$HOOK > out.log 2>&1 <<EOF || { cat out.log >&2; echo "hook refused HEAD or a deletion" >&2; exit 1; }
+refs/heads/main $(git rev-parse HEAD) refs/heads/main $zero
+(delete) $zero refs/heads/gone $(git rev-parse HEAD)
+EOF
+
 # 3. Frontmatter add-metadata.py will not rewrite stops the push and keeps the cursor.
 cursor="$(cat .metadata-scan-cursor)"
 printf -- '---\nname: B\ndescription: D\ndivision: a\ndivision: b\n---\nbody\n' > testing/testing-b.md
@@ -100,5 +138,19 @@ git commit -q -m "drop bad agent"
 echo 0000000000000000000000000000000000000000 > .metadata-scan-cursor
 $HOOK > out.log 2>&1 || grep -q 'push again' out.log || { cat out.log >&2; echo "hook failed after a bad cursor" >&2; exit 1; }
 grep -q 'running full scan' out.log
+
+# 5. A directory replaced by a link to outside the tracked path is never followed, even by --full.
+git rm -q --cached -r . > /dev/null
+rm -rf testing outside .metadata-scan-cursor
+mkdir -p testing/deep outside
+printf -- '---\nname: D\ndescription: D\n---\nbody\n' > testing/deep/testing-d.md
+git add testing/deep/testing-d.md scripts .claude
+git commit -q -m "add deep agent"
+rm -rf testing/deep
+printf -- '---\nname: O\ndescription: D\n---\nbody\n' > outside/testing-d.md
+ln -s ../outside testing/deep
+python3 scripts/add-metadata.py --full > out.log 2>&1 || { cat out.log >&2; echo "full scan failed" >&2; exit 1; }
+[ "$(cat outside/testing-d.md)" = "$(printf -- '---\nname: O\ndescription: D\n---\nbody')" ] ||
+    { echo "full scan wrote through a directory link" >&2; exit 1; }
 
 echo "ok: pre-push hook commits only metadata and stops on failures"

@@ -33,6 +33,15 @@ case $? in
     *) fail "git diff failed" ;;
 esac
 
+# The scan reads HEAD, so only a push of HEAD's commit can be checked; refs git sends on stdin as
+# "<local ref> <local sha> <remote ref> <remote sha>", deletions with an all-zero local sha.
+head="$(git rev-parse HEAD)" || fail "no HEAD commit"
+while read -r local_ref local_sha remote_ref remote_sha; do
+    case "$local_sha" in
+        *[!0]*) [ "$local_sha" = "$head" ] || fail "pushing $local_ref, which is not the checked-out commit; check it out and push from there" ;;
+    esac
+done
+
 echo "pre-push: Running incremental metadata scan..."
 python3 "$SCRIPT" || fail "add-metadata.py failed"
 
