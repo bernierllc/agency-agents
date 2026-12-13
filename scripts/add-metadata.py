@@ -227,20 +227,27 @@ def derive_version_from_history(filepath):
       - 'rewrite', 'refactor' with large diff = major
     """
     rel = tree_path(filepath)
-    # The file's versions, oldest first: each distinct UTF-8 text it had. A snapshot that is not UTF-8 (a note that
-    # later became an agent, an editor's UTF-16 save) or empty (deleted) is no version of an agent, and a commit that
-    # leaves the text as it was (say, back from such a snapshot) is no change.
+    # The file's versions, oldest first: each distinct UTF-8 text it had as a regular file. A snapshot that is absent
+    # (deleted), not a regular file (a symlink's blob is its target) or not UTF-8 (a note that later became an agent, an
+    # editor's UTF-16 save) is no version of an agent, nor is an empty file before the first text; a commit that leaves
+    # the text as it was (say, back from such a snapshot) is no change. Records split on NUL: a subject may hold U+2028.
     versions = []
-    for line in git_log(filepath, '--reverse', '--format=%H %s').splitlines():
-        sha, _, subject = line.partition(' ')
-        text = review.decode(git_exact('show', f'{sha}:{rel}'))
-        if text and (not versions or text != versions[-1][2]):
-            versions.append((sha, subject.lower(), text))
+    for record in git_log(filepath, '-z', '--reverse', '--format=%H %s').split('\0'):
+        sha, _, subject = record.partition(' ')
+        entry = git_exact('ls-tree', '-z', sha, '--', rel).decode('utf-8', 'replace')  # "<mode> <type> <oid>\t<path>"
+        mode, _, oid = entry.split('\t', 1)[0].partition(' blob ')
+        if not sha or mode not in review.REGULAR:
+            continue
+        text = review.decode(review.blob(oid))
+        if text is not None and (text or versions) and (not versions or text != versions[-1][3]):
+            versions.append((sha, oid, subject.lower(), text))
 
     major, minor, patch = 1, 0, 0
 
-    for (prev_sha, _, prev), (sha, subject, _) in zip(versions, versions[1:]):
-        stat_line = git_exact('diff', '--numstat', f'{prev_sha}..{sha}', '--', rel).decode('utf-8', 'replace').strip()
+    for (_, prev_oid, _, prev), (sha, oid, subject, _) in zip(versions, versions[1:]):
+        # blob to blob as text: neither the path's diff attributes (`-diff`) nor a textconv driver changes the count
+        stat_line = git_exact('diff', '--numstat', '--text', '--no-textconv', '--no-ext-diff',
+                              prev_oid, oid).decode('utf-8', 'replace').strip()
         added, deleted = 0, 0
         if stat_line:
             parts = stat_line.split('\t')

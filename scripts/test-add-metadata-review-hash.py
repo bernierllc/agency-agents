@@ -388,6 +388,50 @@ def check_retry():
         if "Traceback" in latin.stderr or "Jos\u00e9" not in trip.read_text():
             failures.append(f"encoding: a Latin-1 log garbled or crashed the scan: {latin.stderr} {trip.read_text()!r}")
         git("commit", "-qnam", "metadata", "--allow-empty")
+        # what counts as a version: histories built first, then one scan derives every version
+        long_body = "---\nname: H\ndescription: D\n---\n" + "".join(f"line {n}\n" for n in range(30))
+        expect = {}
+        sep = root / "engineering" / "engineering-sep.md"  # a U+2028 in a subject does not split the record
+        sep.write_text(long_body)
+        git("add", str(sep))
+        git("commit", "-qnm", "sep")
+        sep.write_text(long_body + "extra\n")
+        git("commit", "-qnam", "chore feat: extra")
+        expect[sep] = "1.1.0"
+        link = root / "engineering" / "engineering-link.md"  # a symlink's target is no earlier version
+        link.symlink_to("engineering-x.md")
+        git("add", str(link))
+        git("commit", "-qnm", "link")
+        link.unlink()
+        link.write_text(long_body)
+        git("add", str(link))
+        git("commit", "-qnm", "link made an agent")
+        expect[link] = "1.0.0"
+        empty = root / "engineering" / "engineering-empty.md"  # an empty file before the first text is no version;
+        empty.write_text("")                                   # emptied later, it is one (a rewrite each way)
+        git("add", str(empty))
+        git("commit", "-qnm", "touch")
+        empty.write_text(long_body)
+        git("commit", "-qnam", "chore: fill")
+        empty.write_text("")
+        git("commit", "-qnam", "chore: truncate")
+        empty.write_text(long_body)
+        git("commit", "-qnam", "chore: restore")
+        expect[empty] = "3.0.0"
+        nodiff = root / "engineering" / "engineering-nodiff.md"  # `-diff` does not hide a rewrite from the count
+        (root / ".gitattributes").write_text("engineering/engineering-nodiff.md -diff\n")
+        nodiff.write_text(long_body)
+        git("add", str(nodiff), ".gitattributes")
+        git("commit", "-qnm", "nodiff")
+        nodiff.write_text(long_body.replace("line", "row"))
+        git("commit", "-qnam", "chore: update")
+        expect[nodiff] = "2.0.0"
+        (root / ".metadata-scan-cursor").unlink(missing_ok=True)
+        run()
+        for path, version in expect.items():
+            if f"version: {version}" not in path.read_text():
+                failures.append(f"version: {path.name} should derive {version}: {path.read_text()[:120]!r}")
+        git("commit", "-qnam", "metadata", "--allow-empty")
         if sys.platform == "darwin":  # a name committed decomposed before precomposition was enabled is found in HEAD
             import unicodedata
             git("config", "core.precomposeUnicode", "false")
