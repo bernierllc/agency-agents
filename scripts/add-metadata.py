@@ -106,15 +106,15 @@ def git_paths(*args):
     return [p.decode('utf-8', 'surrogateescape') for p in out.split(b'\0') if p]
 
 
-def tracked_regular_md():
-    """Tracked .md files that are regular files: a symlink is never opened, so a scan cannot rewrite its target."""
-    out = subprocess.run(['git', 'ls-files', '-s', '-z', '--', '*.md'], capture_output=True, cwd=REPO_ROOT, check=True).stdout
-    entries = (e.decode('utf-8', 'surrogateescape').split('\t', 1) for e in out.split(b'\0') if e)
-    return {path for info, path in entries if info.split()[0] in ('100644', '100755')}
+def committed_regular_md():
+    """{.md path: object id} for regular files in HEAD, the commit a push sends: a staged-only file is not part of it,
+    and a symlink or submodule there is never opened, so a scan cannot rewrite a link's target."""
+    entries, _ = review.modes('HEAD')
+    return {p: oid for p, (mode, oid) in entries.items() if p.endswith('.md') and mode in review.REGULAR}
 
 
 def agent_files(paths):
-    regular = tracked_regular_md()
+    regular = committed_regular_md()
     full = (os.path.join(REPO_ROOT, p) for p in paths if p in regular)
     # isfile: tracked but deleted in the working tree is skipped; a link in any component (a file replaced by one, or
     # a directory link) would send the write outside the tracked file
@@ -155,8 +155,8 @@ def review_ignores():
 
 
 def get_all_agent_files():
-    """Every tracked agent .md file (is_agent_file skips docs, dot-directories and what the reviewer excludes)."""
-    return agent_files(tracked_regular_md())
+    """Every committed agent .md file (is_agent_file skips docs, dot-directories and what the reviewer excludes)."""
+    return agent_files(committed_regular_md())
 
 
 # ---------------------------------------------------------------------------
@@ -512,19 +512,16 @@ def process_file(filepath, incremental_since=None):
 # ---------------------------------------------------------------------------
 
 def uncommitted(files):
-    """Scanned files in HEAD whose owned metadata in the working tree differs from HEAD's copy. The push sends HEAD,
-    so a rewrite counts as done only once it is committed: a retry before then finds nothing to write but still stops.
-    A file not in HEAD is not part of the push. HEAD's entry is found as the reviewer finds it (by its exact path, or
-    its one spelling in the other Unicode form) and read by object id: git precomposes a path it is given."""
-    head, pending = review.modes('HEAD'), []
+    """Scanned files (all regular files in HEAD) whose owned metadata in the working tree differs from HEAD's copy. The
+    push sends HEAD, so a rewrite counts as done only once it is committed: a retry before then finds nothing to write
+    but still stops. HEAD's copy is read by object id: git precomposes a path it is given, which would miss a name
+    committed decomposed."""
+    head, pending = committed_regular_md(), []
     for filepath in files:
         rel = os.path.relpath(filepath, REPO_ROOT)
-        path = review.find(head, rel.replace(os.sep, '/'))
-        if path is None:
-            continue
         with open(filepath, 'r', encoding='utf-8', newline='') as f:
             here = parse_front_matter(f.read())
-        text = review.decode(review.blob(head[0][path][1]))
+        text = review.decode(review.blob(head[rel.replace(os.sep, '/')]))
         try:
             there = parse_front_matter(text) if text is not None else None
         except review.FrontmatterError:  # HEAD's copy is unreadable; the working tree's is fine, so it differs

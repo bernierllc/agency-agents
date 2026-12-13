@@ -307,15 +307,34 @@ def check_retry():
         # a staged agent not in HEAD, with nothing to rewrite, is not part of the push: it does not stop it
         (root / ".metadata-scan-cursor").unlink()
         (root / "engineering" / "engineering-y.md").write_text(
-            "---\nname: N\ndescription: D\nversion: 1.2.0\nauthor: alice\nsource: msitarzewski/agency-agents\n"
-            "division: engineering\n---\nbody\n")
+            "---\nname: N\ndescription: D\n---\nbody\n")  # needs metadata: a scan of it would rewrite it
+        before = (root / "engineering" / "engineering-y.md").read_text()
         git("add", "engineering/engineering-y.md")
-        run()  # settles the new file's own metadata
         staged = run()
-        if staged.returncode != 0:
-            failures.append(f"retry: a staged agent outside HEAD stopped the push: {staged.stderr}")
-        git("rm", "-q", "--cached", "engineering/engineering-y.md")
+        if staged.returncode != 0 or (root / "engineering" / "engineering-y.md").read_text() != before:
+            failures.append(f"retry: a staged agent outside HEAD was rewritten or stopped the push: {staged.stderr}")
+        git("rm", "-qf", "--cached", "engineering/engineering-y.md")
         (root / "engineering" / "engineering-y.md").unlink()
+        # a submodule (gitlink) or symlink in HEAD, replaced by a staged agent, is not a committed agent: never read
+        sub_oid = git("rev-parse", "HEAD").decode().strip()
+        git("update-index", "--add", "--cacheinfo", f"160000,{sub_oid},engineering/sub.md")
+        link_oid = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=root, env=env, input=b"engineering-x.md",
+                                  check=True, capture_output=True).stdout.decode().strip()
+        git("update-index", "--add", "--cacheinfo", f"120000,{link_oid},engineering/link.md")
+        git("commit", "-qnm", "a submodule and a symlink")
+        for name in ("sub.md", "link.md"):
+            git("rm", "-q", "--cached", f"engineering/{name}")
+            (root / "engineering" / name).write_text(before)
+            git("add", f"engineering/{name}")
+        (root / ".metadata-scan-cursor").unlink(missing_ok=True)
+        replaced = run()
+        if replaced.returncode != 0:
+            failures.append(f"retry: a staged agent over a committed submodule or symlink stopped the push: {replaced.stderr}")
+        git("reset", "-q", "HEAD", "--", "engineering/sub.md", "engineering/link.md")
+        for name in ("sub.md", "link.md"):
+            (root / "engineering" / name).unlink()
+        git("rm", "-q", "--cached", "engineering/sub.md", "engineering/link.md")
+        git("commit", "-qnm", "drop them")
         if sys.platform == "darwin":  # a name committed decomposed before precomposition was enabled is found in HEAD
             import unicodedata
             git("config", "core.precomposeUnicode", "false")
