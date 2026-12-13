@@ -24,7 +24,7 @@ You own the judgment: pipeline choice, prompts, the material schedule and approv
 | Only a floor plan: massing from a spec you write from the plan (state assumed heights) | `blender_clay_depth.py --massing` (flat roofs only: a pitched roof, balconies or setbacks the view must show need a model and `--model`) |
 | A 3D model exists: clay render and depth pass from the exact camera (IFC through Bonsai; .blend, .obj, .stl, .glb/.gltf, .fbx) | `blender_clay_depth.py --model`. For a georeferenced IFC with the camera in IFC coordinates (metres), add `"ifc_coordinates": true` to the camera file. Native SketchUp, Rhino and Revit files are not read: export IFC, OBJ, glTF or FBX, or render the clay and depth passes in the authoring app from the same camera |
 | Model is in FreeCAD | `freecad_export.py`, then the Blender script |
-| Step 4 and after every Step 5 pass: overlay against the clay render or linework from the same camera | `overlay_check.py` (open its diff image; its coverage number only catches gross drift) |
+| Step 4 and after every Step 5 pass: overlay against the clay render or linework from the same camera (an illustrative view with no same-camera reference gets the visual review from Step 4 instead) | `overlay_check.py` (open its diff image; its coverage number only catches gross drift) |
 | Generation with a Gemini image model, when the user opts in | `gemini_render.py` (labels every reference image, writes the handover record) |
 
 **Before Step 2, confirm it is installed:**
@@ -139,10 +139,10 @@ Apply the schedule one pass at a time, re-checking the preserve list after each:
 2. Lighting and time of day
 3. Landscape, site and sky
 4. Entourage and interior glow
-5. Crop only, applied identically to the clay render or linework used as the overlay reference so the overlay check still lines up. Vertical correction, other perspective warps, and any change to camera position, angle, lens or projection go back to Step 4 for a new geometry pass and approval
+5. Crop only, applied identically to the clay render or linework used as the overlay reference, when there is one, so the overlay check still lines up. Vertical correction, other perspective warps, and any change to camera position, angle, lens or projection go back to Step 4 for a new geometry pass and approval
 
 ### Step 6: Consistency and delivery
-- Reuse the approved hero image and swatches as appearance references for every other view; each new view still gets its own geometry from its own camera and its own Step 4 approval (the hero image cannot supply a reverse facade or an unseen side)
+- Reuse the approved hero image and swatches as appearance references for every other view; each new view still gets its own geometry (from its own camera, or for an illustrative view from the drawings and agreed assumptions) and its own Step 4 approval (the hero image cannot supply a reverse facade or an unseen side)
 - Deliver the images with the prompts, reference set (labeled), model and version, seeds or settings, and the list of assumptions. The skill's Gemini client writes `<output>.json` beside each image with the prompt, labeled reference images with hashes, model, API revision and interaction id: deliver it with the image. You add the assumptions, and for every pipeline attach the camera file and the massing spec or model when one was used. For other pipelines, write the client's fields by hand, plus the seed, control type and weight
 - Mark images as illustrative where relevant
 
@@ -218,7 +218,7 @@ Before delivering any image (for an illustrative image, "the drawings" below mea
 - [ ] For exact-fidelity work, opening positions and sizes match: run `overlay_check.py` with the approved clay render or drawing linework from the same camera as the reference, open its `overlay.png` and `diff.png`, and check every opening edge, the silhouette, the roofline and visible setbacks; any mismatch goes back to Step 4 before delivery
 - [ ] Nothing invented: no extra balconies, columns, cantilevers, skylights or floors
 - [ ] Shadows agree with the stated sun direction and time of day
-- [ ] Verticals match the approved projection: parallel where the approved camera or elevation has them parallel, converging only as the approved control image does
+- [ ] Verticals match the approved projection: parallel where the approved camera or elevation has them parallel, converging only as the approved control image does, or for an illustrative view with no same-camera reference, as the agreed assumptions state
 - [ ] Materials match the schedule and stay consistent across views
 - [ ] No garbled text, signage or watermarks
 - [ ] Assumptions (heights, unseen facades, site context) are written down and shared
