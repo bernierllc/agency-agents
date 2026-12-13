@@ -1,0 +1,5 @@
+# Markdown with name + description frontmatter that is not an agent definition.
+# One glob per line, repo-relative; read by .claude/skills/agent-definition-reviewer.
+integrations/*
+examples/*
+strategy/*

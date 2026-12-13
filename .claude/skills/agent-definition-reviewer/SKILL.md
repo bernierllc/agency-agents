@@ -1,0 +1,117 @@
+---
+name: agent-definition-reviewer
+description: Use when an agent definition (a Claude Code or Gemini CLI subagent Markdown file with `name` and `description` frontmatter) is added or changed, when a commit is blocked with `agent-definition-reviewer:`, when asked to review, modernize or audit agent definitions one at a time or in bulk, or when its guidance cache is 30 or more days old. Reviews each definition against cached vendor guidance (Claude, Codex, Gemini), edits it, and stamps `reviewed_against` and `reviewed_hash` in its frontmatter; a pre-commit hook blocks commits of unreviewed or changed definitions.
+version: 1.0.0
+author: Bernier LLC
+---
+
+# Agent definition reviewer
+
+Agent definitions written for older models carry habits that now backfire: shouted `CRITICAL`/`MUST` rules, persona-first descriptions, missing tool limits, instructions to push the model harder. This skill reviews definitions against vendor guidance kept in `guidance/cache.md`, fixes them, and records the review in the file so it is not repeated until the file or the guidance changes.
+
+Two halves, each doing its own job:
+
+- `scripts/agent_review.py` (stdlib Python) is deterministic: it finds agent definitions, says which need a review, writes the stamp and reports the cache age. The pre-commit hook runs it.
+- You do the judgment: refresh the cache when it is stale, review each definition against the rules, and edit it.
+
+Run the script from the repository root as `python3 <this skill>/scripts/agent_review.py …`, where `<this skill>` is the directory holding this file (in a repo where it is installed, `.claude/skills/agent-definition-reviewer`).
+
+## The stamp
+
+A reviewed definition carries two frontmatter lines, written only by `stamp`:
+
+```yaml
+reviewed_against: agent-guidance/2026-12-13   # the cache version it was reviewed against
+reviewed_hash: sha256:3f9c0a1b2c3d4e5f        # hash of the content that was reviewed
+```
+
+The hash covers the body and every frontmatter field except the stamp itself and bookkeeping fields (`version`, `author`, `contributors`, `source`, `division`, `color`, `emoji`, `vibe`). Values are compared with whitespace and quoting collapsed. So writing the stamp, bumping `version`, or a metadata script re-wrapping the description does not mark the file as changed; editing the description, tools or body does.
+
+`check` reports one status per definition:
+
+| status | meaning | blocks a commit |
+|---|---|---|
+| `ok` | stamped, unchanged, against the current cache version | no |
+| `unreviewed` | no stamp | yes, when the commit changes its content |
+| `changed` | content differs from what was stamped | yes, when the commit changes its content |
+| `outdated` | unchanged, but stamped against an older cache version | no (shows in bulk checks) |
+
+## Commands
+
+```
+agent_review.py check --staged               # what the pre-commit hook runs
+agent_review.py check --since origin/main    # the same rule for a branch or PR (CI)
+agent_review.py check PATH ...               # files or directories
+agent_review.py check --all                  # every tracked or untracked, not ignored .md agent definition
+agent_review.py check --all --paths-only     # just the paths needing review, one per line
+agent_review.py stamp PATH ...               # after you reviewed and edited them
+agent_review.py cache                        # cache version and age; exit 1 when stale
+agent_review.py cache --checked [--changed]  # record a refresh (see Refresh)
+```
+
+A file is an agent definition when it is Markdown whose frontmatter has both `name` and `description` and it is not a `SKILL.md`. Paths matching a glob in `.agent-review-ignore` at the repo root (one per line, repo-relative, `#` comments) are skipped, as are git-ignored files. Exit codes: 0 nothing to do, 1 review or refresh needed, 2 usage or git error.
+
+## Review workflow
+
+1. **Cache first.** Run `cache`. If it says stale, do Refresh below before anything else; `stamp` refuses while the cache is stale.
+2. **Find the work.** A blocked commit lists the files. Otherwise run `check` on the paths you were given, or `check --all --paths-only` for a sweep. Files already `ok` need nothing.
+3. **Read `guidance/cache.md`** once: the Formats section for the file's platform and every rule under Rules.
+4. **Review each file against every rule.** For each rule that the file breaks, note the line and the fix. Read the whole file; do not stop at the first finding.
+5. **Edit the file.** Keep its mission, domain knowledge, checklists and deliverables; change how they are said, scoped and routed. Smallest edit that satisfies the rule. Where a rule calls for a judgment the owner should make (splitting an agent, changing its tools in a way that removes a capability, choosing a model), make no change for it and report it.
+6. **Follow the repo's own rules for agent files.** For example, a repo that versions agents (agency-agents: patch for wording, minor for new capability, major for a rewrite) needs the `version` bump in the same edit.
+7. **Stamp** the files you reviewed: `stamp PATH ...`. Stamp a file only after reviewing it in this session against the current cache; the stamp is your statement that you did.
+8. **Re-run `check`** on the same paths and confirm each is `ok`. In a commit flow, `git add` the files and commit again.
+9. **Report** per file: the rules applied, what changed, and anything left for the owner (step 5).
+
+A file with nothing to fix is still stamped after its review, so it is not reviewed again.
+
+### Bulk reviews
+
+For more than about five files, split the list into batches and give each batch to a subagent (one file owned by exactly one subagent; a cheaper model is fine for this). Brief each one with: the paths, the path to `guidance/cache.md`, steps 3 to 6 above, and "do not stamp; return per file the rules applied, the edits made and the owner items". Then check the edits yourself (read the diff), and stamp and re-check from the main session. That keeps the stamp a statement from the agent that verified the work.
+
+## Refresh
+
+Run when `cache` reports stale (`checked` 30 or more days ago), or when asked.
+
+1. Fetch each page in the cache's Sources table. For `claude-latest-model`, open `claude-prompting`'s model table first and use the newest model's page; update the row if it changed.
+2. Compare each page with what `guidance/cache.md` says it says: the field lists in Formats, the current model families line, and every rule that cites it. Look for new or removed fields, renamed pages (follow redirects and update the URL), new advice that changes a rule, and advice that no longer appears.
+3. Edit `guidance/cache.md` for every difference. Each rule keeps its source citation. Do not add rules from sources outside the table; propose a new source instead.
+4. Record the refresh:
+   - nothing in the rules or formats changed: `cache --checked` (moves `checked` only, so stamped agents stay `ok`);
+   - something changed: `cache --checked --changed` (moves `version` too, so every stamped agent becomes `outdated` and shows in the next bulk check).
+5. If a page cannot be fetched, do not mark the cache checked; say which page failed.
+6. The cache lives in this skill directory. If the directory is committed to a repo, commit the refreshed file there. The upstream copy is `agent-definition-reviewer/guidance/cache.md` in the claude-skills repo; send the change there too so the next install starts current, with the skill's version bumped.
+
+## Installing it in a repo
+
+1. `aec install skill agent-definition-reviewer` in the repo (a project install, so the skill lands in `.claude/skills/agent-definition-reviewer`), and commit that directory: the hook runs the checker and reads the cache from it.
+2. aec writes the `git` entry in this skill's `hooks.json` into the repo's active hooks directory as a `pre-commit` block. It runs `check --staged` and fails the commit when a staged agent definition is `unreviewed` or `changed` and the commit changes its content. A repo without the committed checker gets the install message and a blocked commit.
+3. Backstop for commits made with `--no-verify`, in CI on pull requests (needs full history, e.g. `actions/checkout` with `fetch-depth: 0`):
+
+   ```yaml
+   - name: Agent definitions are reviewed
+     run: python3 .claude/skills/agent-definition-reviewer/scripts/agent_review.py check --since origin/${{ github.base_ref }}
+   ```
+4. List anything that looks like an agent but is not one (examples, templates) in `.agent-review-ignore`.
+
+Existing definitions start `unreviewed` and block nothing until a commit changes their content. "Content" is the hash above, so commits that only touch bookkeeping fields (a metadata script's rewrite) or only move the file pass. A commit concluding a merge is not checked (the content came from elsewhere); `check --since` in CI still sees it. Sweep existing definitions with a bulk review when convenient.
+
+## Limits
+
+- The stamp says a review happened; it does not prove it. CI can check that a stamp is present and current, not that the review was good.
+- A stale cache blocks stamping, so 30 days after the last refresh, the first person to edit an agent does the refresh. That is deliberate: reviews are only as current as the guidance.
+- Codex TOML agents are not parsed. Apply the rules to them by hand.
+- The hook runs the working-tree copy of the checker, so a commit that edits the checker is checked by its own edit. CI runs the committed copy.
+
+<!-- feedback-loop:begin -->
+## Feedback
+
+If the `feedback-loop` skill is installed, use it to improve this skill over time:
+
+- When this skill's own instructions cause rework, a wrong default, a missed case or a needless
+  pause, log it as it happens: subject `skill:agent-definition-reviewer`, with the phase or section at fault and the
+  concrete fix to these instructions.
+- At the end of a run, check `skill:agent-definition-reviewer`; if a review is due, make the feedback-loop offer.
+
+If `feedback-loop` is not installed, ignore this section.
+<!-- feedback-loop:end -->

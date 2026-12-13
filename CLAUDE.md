@@ -69,6 +69,20 @@ tools: Read, Write, Edit, Bash       # optional
 | `emoji` | Display emoji |
 | `tools` | Comma-separated list of tools the agent uses |
 | `vibe` | One-line personality summary |
+| `reviewed_against` | Guidance version the agent was last reviewed against (`agent-guidance/YYYY-MM-DD`). Written only by the reviewer's `stamp` |
+| `reviewed_hash` | Hash of the reviewed content (`sha256:…`). Written only by `stamp`; never hand-edit |
+
+## Agent Review
+
+Agent definitions are reviewed against current Claude, Codex and Gemini guidance by the `agent-definition-reviewer` skill, vendored at `.claude/skills/agent-definition-reviewer` (upstream: bernierllc/claude-skills; refresh with `aec install skill agent-definition-reviewer`). Its `SKILL.md` has the full workflow.
+
+- **When:** any commit that changes an agent's content (body, `name`, `description`, `tools`, other non-bookkeeping fields). Version bumps, contributor updates from `add-metadata.py`, and renames don't count, so the pre-push metadata commit never needs a review.
+- **Enforced by:** the skill's pre-commit hook (install per clone: `aec install skill agent-definition-reviewer`) and the `Agent Review` CI workflow (`check --since origin/main`).
+- **How:** ask Claude to review the agent with the agent-definition-reviewer skill. It edits the file, bumps `version` per the table below, and stamps `reviewed_against` / `reviewed_hash`.
+- **Bulk:** `python3 .claude/skills/agent-definition-reviewer/scripts/agent_review.py check --all --paths-only` lists every agent needing a review. Agents that are `outdated` (stamped against older guidance) appear there but don't block commits.
+- **Guidance cache:** `.claude/skills/agent-definition-reviewer/guidance/cache.md`. Once it's 30 days old, the reviewer refetches the vendor pages before stamping. Commit the refreshed cache and send it upstream.
+- **Not agents:** paths in `.agent-review-ignore` are skipped.
+- Upstream agents changed by an upstream merge show up in that PR's `Agent Review` check. Review them there, or add them to `.agent-review-ignore` if we decide not to diverge from upstream.
 
 ## Version Bumping
 

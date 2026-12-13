@@ -1,0 +1,25 @@
+name: Agent Review
+
+# Backstop for the agent-definition-reviewer pre-commit hook (bypassed by --no-verify,
+# absent in clones that never installed it): every agent definition whose content
+# changed on this PR must carry a current review stamp.
+on:
+  pull_request:
+    paths:
+      - '**.md'
+      - '.agent-review-ignore'
+      - '.claude/skills/agent-definition-reviewer/**'
+
+permissions:
+  contents: read
+
+jobs:
+  agent-review:
+    name: Agent definitions are reviewed
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check changed agent definitions
+        run: python3 -I .claude/skills/agent-definition-reviewer/scripts/agent_review.py check --since "origin/${{ github.base_ref }}"
