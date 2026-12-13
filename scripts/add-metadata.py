@@ -320,36 +320,40 @@ def to_github_handle(name):
 # Front matter parsing and building
 # ---------------------------------------------------------------------------
 
+OWNED_FIELDS = ('version', 'author', 'contributors', 'source', 'division')
+CLOSING_DELIMITER = re.compile(r'^---[ \t]*$', re.M)
+PREAMBLE = ''  # lines before the first key, kept as written
+
+
 def parse_front_matter(content):
-    """Parse existing YAML front matter. Returns (front_matter_dict, body, had_frontmatter)."""
-    if not content.startswith('---'):
+    """Parse existing YAML front matter. Returns (front_matter_dict, body, had_frontmatter).
+
+    The dict maps each key to its value (for the fields this script reads) and `raw` maps each key, and PREAMBLE,
+    to its lines exactly as written, so build_front_matter rewrites only the fields this script owns."""
+    if not content.startswith('---\n'):
         return {}, content, False
 
-    end = content.find('---', 3)
-    if end == -1:
+    close = CLOSING_DELIMITER.search(content, 4)
+    if close is None:
         return {}, content, False
 
-    fm_text = content[3:end].strip()
-    body = content[end + 3:].lstrip('\n')
+    fm_text = content[4:close.start()]
+    body = content[close.end():].lstrip('\n')
 
-    fm = {}
-    current_key = None
-    current_val_lines = []
+    fm = {'raw': {PREAMBLE: []}}
+    current_key = PREAMBLE
 
-    for line in fm_text.split('\n'):
+    for line in fm_text.split('\n')[:-1] if fm_text.endswith('\n') else fm_text.split('\n'):
         match = re.match(r'^(\w[\w-]*)\s*:\s*(.*)', line)
         if match:
-            if current_key:
-                val = '\n'.join(current_val_lines).strip()
-                fm[current_key] = val
             current_key = match.group(1)
-            current_val_lines = [match.group(2)]
-        elif current_key:
-            current_val_lines.append(line)
+            fm['raw'][current_key] = []
+        fm['raw'][current_key].append(line)
 
-    if current_key:
-        val = '\n'.join(current_val_lines).strip()
-        fm[current_key] = val
+    for key, lines in fm['raw'].items():
+        if key != PREAMBLE:
+            first = re.match(r'^\w[\w-]*\s*:\s*(.*)', lines[0]).group(1)
+            fm[key] = '\n'.join([first] + lines[1:]).strip()
 
     return fm, body, True
 
@@ -373,38 +377,26 @@ def parse_contributors_field(val):
 
 
 def build_front_matter(fm):
-    """Build YAML front matter string from dict, preserving field order."""
-    order = ['name', 'description', 'version', 'author', 'contributors', 'source', 'division', 'color', 'emoji', 'tools']
-    lines = ['---']
+    """Build the front matter: every field this script does not own keeps its original lines and position (agent
+    reviews hash those lines, so reformatting them would mark the agent changed); owned fields are rewritten in place,
+    and owned fields the file lacked are appended."""
+    raw = fm.get('raw', {PREAMBLE: []})
+    lines = ['---'] + raw[PREAMBLE]
 
-    for key in order:
-        if key not in fm:
-            continue
+    def owned(key):
         val = fm[key]
-        if key == 'description':
-            # lint-agents.sh rejects folded (>) scalars: keep description on one line,
-            # double-quoted when plain YAML would misparse it.
-            val = ' '.join(val.lstrip('>').split())
-            if val.startswith('"') and val.endswith('"'):
-                lines.append(f'{key}: {val}')
-            elif re.search(r': |^[\[\]{}&*!|>\'"%@`#-]| #|"', val) or val.endswith(':'):
-                esc = val.replace('\\', '\\\\').replace('"', '\\"')
-                lines.append(f'{key}: "{esc}"')
-            else:
-                lines.append(f'{key}: {val}')
-        elif key == 'contributors':
-            lines.append(f'{key}:')
+        if key == 'contributors':
             contribs = val if isinstance(val, list) else parse_contributors_field(val)
-            for c in contribs:
-                lines.append(f'  - "{c}"')
-        elif key in ('description', 'name') and ('"' in str(val) or ':' in str(val)):
-            lines.append(f'{key}: "{val}"')
-        else:
-            lines.append(f'{key}: {val}')
+            return [f'{key}:'] + [f'  - "{c}"' for c in contribs]
+        return [f'{key}: {val}']
 
-    for key in fm:
-        if key not in order:
-            lines.append(f'{key}: {fm[key]}')
+    for key in raw:
+        if key == PREAMBLE:
+            continue
+        lines += owned(key) if key in OWNED_FIELDS and key in fm else raw[key]
+    for key in OWNED_FIELDS:
+        if key in fm and key not in raw:
+            lines += owned(key)
 
     lines.append('---')
     return '\n'.join(lines)

@@ -112,6 +112,8 @@ The script stores its cursor in `.metadata-scan-cursor` (gitignored). On first r
 
 This runs automatically as a **pre-push hook** — you don't need to run it manually.
 
+It rewrites only the fields it owns (`version`, `author`, `contributors`, `source`, `division`); every other line of the frontmatter is written back exactly as it was, so its commits never change an agent's review hash. `scripts/test-add-metadata-review-hash.py` (run by the `Agent Review` workflow) checks that against every agent.
+
 ## Adding a New Agent
 
 1. Create `<division>/<division>-<agent-name>.md` in the appropriate directory
