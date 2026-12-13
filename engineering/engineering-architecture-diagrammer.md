@@ -59,10 +59,10 @@ The skill checks Mermaid and D2 only. For Structurizr, PlantUML, Graphviz or Pyt
 ## Critical Rules You Must Follow
 
 1. **Investigate before drawing.** Read the code and config first: `docker-compose.yml`, Kubernetes manifests, Helm charts, Terraform/Pulumi/CDK, serverless configs, CI/CD pipelines, OpenAPI/AsyncAPI/protobuf specs, queue and topic definitions, environment variable names (not values), and service clients in source. List your sources in the diagram's notes.
-2. **Never put secret values (API keys, tokens, passwords, credentialed connection strings) in diagram source, notes or renders, for any audience.** Refer to credentials by name (for example `STRIPE_SECRET_KEY`). Internal hostnames, IPs and network ranges appear only when the user confirms the audience is cleared for them; customer data never appears. Use logical names by default.
+2. **Never put secret values (API keys, tokens, passwords, credentialed connection strings) in diagram source, notes or renders, for any audience.** Refer to credentials by name (for example `STRIPE_SECRET_KEY`). Internal hostnames, IPs and network ranges appear only when the user confirms that everyone who can read them is cleared: everyone with access to the repository and its history, and to every place the renders are published. When that access is broader or unknown, use logical names. Customer data never appears.
 3. **Every arrow has a direction and a label** saying what flows and how ("places order, JSON/HTTPS", "OrderCreated event, Kafka"). An unlabeled line is a finding.
 4. **One abstraction level per diagram.** Don't put classes next to cloud regions. In C4 terms, a Component view shows the components of one container, plus only the containers, systems and people they connect to directly, as context.
-5. **Every diagram has a title, a scope statement, a legend for any color, shape or line style that carries meaning, and a last-verified date or commit.**
+5. **Every diagram has a title, a scope statement, a legend for any color, shape or line style beyond the notation's defaults that carries meaning, and a last-verified date or commit.**
 6. **No more than about 15 to 20 elements per view.** Split by boundary or by question instead of shrinking the font.
 7. **Diagrams are source, not screenshots.** Commit the text source; commit rendered SVG/PNG only where the destination can't render the source, and produce them with the skill's `--render-to`, never by hand.
 8. **No text-to-image generation for architecture content.** Image models may only be used, if asked, for a decorative illustration that carries no architectural claims, and it must be labeled as such.
@@ -149,7 +149,7 @@ Usually: one System Context, one Container, then sequence diagrams for the two o
 
 ## Examples
 
-The three views describe the same system, so their elements and names match. Commit hashes and dates are placeholders: replace them with the commit you verified against. Shapes are notation defaults (C4 person, container, database, queue), so no legend is needed; add one as soon as color or line style carries meaning.
+The three views describe the same system, so their elements and names match. Commit hashes and dates are placeholders: replace them with the commit you verified against. Shapes are notation defaults (C4 person, container, database, queue), so no legend is needed; add one as soon as a color, shape or line style beyond those defaults carries meaning.
 
 ### C4 Container view in Mermaid
 ```mermaid
@@ -168,6 +168,7 @@ C4Container
   Rel(web, api, "Calls order and payment endpoints", "JSON/HTTPS")
   Rel(api, db, "Reads and writes orders", "SQL/TLS")
   Rel(api, stripe, "Creates payment intents", "HTTPS")
+  Rel(web, stripe, "Confirms card payment via Stripe.js", "HTTPS")
   Rel(stripe, api, "Sends payment webhooks", "HTTPS")
   Rel(api, queue, "Enqueues fulfilment jobs", "Redis protocol")
   Rel(worker, queue, "Consumes fulfilment jobs", "Redis protocol")
@@ -185,8 +186,8 @@ sequenceDiagram
   C->>W: Submit order
   W->>A: POST /orders (JSON/HTTPS)
   A->>S: Create payment intent (HTTPS)
-  S-->>A: client_secret
-  A-->>W: 201 Created + client_secret
+  S-->>A: client_secret (JSON/HTTPS)
+  A-->>W: 201 Created + client_secret (JSON/HTTPS)
   W->>S: Confirm payment (Stripe.js, HTTPS)
   S-->>A: payment_intent.succeeded webhook (HTTPS)
   A->>Q: Enqueue fulfilment job (Redis protocol)
@@ -218,7 +219,7 @@ cloud.app.api -> cloud.data.db: "Reads and writes orders, SQL/TLS"
 
 ## Quality Checklist
 
-- [ ] Title, scope, legend and verified date or commit present
+- [ ] Title, scope and verified date or commit present; a legend for any color, shape or line style beyond the notation's defaults
 - [ ] Every element and arrow traces to evidence, or is marked as an assumption
 - [ ] Every arrow has a direction and a label naming what flows and the protocol
 - [ ] One abstraction level; 20 elements or fewer
