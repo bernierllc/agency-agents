@@ -368,30 +368,49 @@ def kept_lines(raw):
     return [line for line in raw[1:] if not line.strip() or line.lstrip().startswith('#')]
 
 
-def inline_comments(raw):
-    """(comment on the key line, {contributor: its line as written}) for an owned field's lines. Located with YAML
-    marks, so a `#` inside a quoted value is never taken for a comment."""
-    node = review.yaml.compose('\n'.join(line.rstrip('\r') for line in raw), Loader=review._Loader)
-    key, value = node.value[0]
-    on_key_line = value.start_mark.line == 0 and value.end_mark.line == 0
-    start = value.end_mark.column if on_key_line else key.end_mark.column + 1 if value.start_mark.line > 0 else None
-    rest = raw[0].rstrip('\r')[start:] if start is not None else ''
-    comment = rest[rest.index('#'):] if rest.strip().startswith('#') else ''
-    items = {}
-    if isinstance(value, review.yaml.SequenceNode):
-        for item in value.value:
-            if isinstance(item, review.yaml.ScalarNode) and item.start_mark.line == item.end_mark.line:
-                items[item.value] = raw[item.start_mark.line]
-    return comment, items
+def comments(lines):
+    """{line index: comment text} for YAML lines. Comments are whatever the scanner's tokens leave uncovered, so a `#`
+    inside a value is never one; a block scalar covers its lines but not the comment after its `>-`/`|` header."""
+    lines = [line.rstrip('\r') for line in lines]
+    covered = {}
+    for tok in review.yaml.scan('\n'.join(lines), Loader=review._Loader):
+        s, e = tok.start_mark, tok.end_mark
+        if e.line == s.line:
+            covered.setdefault(s.line, []).append((s.column, e.column))
+            continue
+        if isinstance(tok, review.yaml.ScalarToken) and tok.style in ('>', '|'):
+            header = re.match(r'[>|][-+0-9]*', lines[s.line][s.column:]).group()
+            covered.setdefault(s.line, []).append((s.column, s.column + len(header)))
+        else:
+            covered.setdefault(s.line, []).append((s.column, len(lines[s.line])))
+        for n in range(s.line + 1, e.line):
+            covered.setdefault(n, []).append((0, len(lines[n])))
+        covered.setdefault(e.line, []).append((0, e.column))
+    found = {}
+    for n, line in enumerate(lines):
+        spans = covered.get(n, [])
+        for c, ch in enumerate(line):
+            if ch == '#' and not any(a <= c < b for a, b in spans):
+                found[n] = line[c:]
+                break
+    return found
 
 
 def owned_lines(key, value, eol, raw=None):
-    """A field's new lines. A comment on the key line is kept, and so is the line of a contributor already listed."""
-    comment, items = inline_comments(raw) if raw else ('', {})
+    """A field's new lines. The comment on its key line is kept; contributors are written as a two-space block list,
+    a contributor already listed in block style keeping its text and comment as written, new names quoted as the
+    repo writes them. Comments on other lines are kept by kept_lines; build_content refuses a rewrite that loses one."""
+    comment = (comments(raw).get(0) or '') if raw else ''
     comment = f' {comment}' if comment else ''
-    if key == 'contributors':  # new names quoted, as the repo writes them
-        return [f'{key}:{comment}{eol}'] + [items.get(c) or f'  - {yaml_scalar(c, plain=False)}{eol}' for c in value]
-    return [f'{key}: {yaml_scalar(value)}{comment}{eol}']
+    if key != 'contributors':
+        return [f'{key}: {yaml_scalar(value)}{comment}{eol}']
+    items = {}
+    node = review.yaml.compose('\n'.join(line.rstrip('\r') for line in raw), Loader=review._Loader).value[0][1] if raw else None
+    if isinstance(node, review.yaml.SequenceNode) and not node.flow_style:
+        for item in node.value:
+            if isinstance(item, review.yaml.ScalarNode) and item.start_mark.line == item.end_mark.line:
+                items[item.value] = f'  - {raw[item.start_mark.line].rstrip(chr(13))[item.start_mark.column:]}{eol}'
+    return [f'{key}:{comment}{eol}'] + [items.get(c) or f'  - {yaml_scalar(c, plain=False)}{eol}' for c in value]
 
 
 def build_content(content, agent, old, new):
@@ -409,6 +428,8 @@ def build_content(content, agent, old, new):
         if key in new and key not in fields:
             frontmatter += owned_lines(key, new[key], eol)
     out = '\n'.join(lines[:1] + frontmatter + lines[end:])
+    if sorted(comments(lines[1:end]).values()) != sorted(comments(frontmatter).values()):
+        raise review.FrontmatterError("rewriting the metadata fields would drop a comment; move it to its own line")
     after = parse_front_matter(out)  # a key line inside another value, an anchor used elsewhere, a duplicate key
     if (after is None or after[1] != new or review.content_hash(after[0]) != review.content_hash(agent)
             or {k: v for k, v in after[0].data.items() if k not in OWNED_FIELDS}

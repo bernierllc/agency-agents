@@ -37,9 +37,17 @@ NEW_VALUES = dict(version="9.9.9", author="some one", contributors=["a-handle", 
                   source="bernierllc/agency-agents", division="elsewhere")
 
 
+def merged(old, new):
+    """The values process_file would write: contributors only ever grow (old names are never dropped)."""
+    out = dict(old, **new)
+    if "contributors" in new and old.get("contributors"):
+        out["contributors"] = sorted(set(old["contributors"]) | set(new["contributors"]))
+    return out
+
+
 def rewrite(text, new=NEW_VALUES):
     agent, old = meta.parse_front_matter(text)
-    return meta.build_content(text, agent, old, dict(old, **new))
+    return meta.build_content(text, agent, old, merged(old, new))
 
 
 def owned_values(text):
@@ -69,7 +77,7 @@ def check_cases():
         out = rewrite(text)
         if review_hash(out, label) != review_hash(text, label):
             failures.append(f"case {label}: hash changed")
-        if owned_values(out) != {**owned_values(text), **NEW_VALUES}:
+        if owned_values(out) != merged(owned_values(text), NEW_VALUES):
             failures.append(f"case {label}: owned values read back as {owned_values(out)}")
         kept = [line for line in text.split("\n") if not line.lstrip("'\"").startswith(meta.OWNED_FIELDS)
                 and not line.startswith("  - ")]  # comment and blank lines included: they are never owned
@@ -85,6 +93,37 @@ def check_cases():
                  "  - helper # previous"):
         if line not in out.split("\n"):
             failures.append(f"case owned-line comments: {line!r} missing from the rewrite")
+    # any shape: the key-line comment is found by YAML tokens, contributors come out as a two-space block list
+    shapes = {
+        "flow contributors": ("contributors: [helper] # people\n", ["contributors: # people", '  - "helper"']),
+        "unindented block list": ("contributors:\n- helper # a\n", ["contributors:", "  - helper # a"]),
+        "four-space block list": ("contributors:\n    - helper # a\n", ["contributors:", "  - helper # a"]),
+        "block scalar header": ("division: >- # rationale\n  stale\n", ["division: engineering # rationale"]),
+        "space before the colon": ("division : stale # why\n", ["division: engineering # why"]),
+    }
+    for label, (fields, expected) in shapes.items():
+        text = "---\n" + base + fields + "---\nbody\n"
+        want = dict(division="engineering") if "division" in fields else dict(contributors=["helper"])
+        if "contributors" in want:
+            want["version"] = "2.0.0"  # forces a rewrite while the contributor list stays the same
+            want["contributors"] = ["helper", "z"]
+            expected = expected + ['  - "z"']
+        try:
+            out = rewrite(text, want)
+        except review.FrontmatterError as exc:
+            failures.append(f"case {label}: {exc}")
+            continue
+        for line in expected:
+            if line not in out.split("\n"):
+                failures.append(f"case {label}: {line!r} missing from the rewrite")
+        if owned_values(out) != {**owned_values(text), **want}:
+            failures.append(f"case {label}: owned values read back as {owned_values(out)}")
+    # a comment the rewrite cannot place is refused, never dropped
+    try:
+        rewrite("---\n" + base + "contributors: [helper,\n  other, # a\n  more]\n---\n", dict(contributors=["z"]))
+        failures.append("case comment inside a flow list: dropped instead of refused")
+    except review.FrontmatterError:
+        pass
     for label, text in {"duplicate owned key": "---\n" + base + "division: a\ndivision: b\n---\n",
                         "duplicate key": "---\n" + base + "tools: a\ntools: b\n---\n"}.items():
         try:
