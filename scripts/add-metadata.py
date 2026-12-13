@@ -150,7 +150,7 @@ def is_agent_file(filepath):
         return False
     parts = rel.split(os.sep)
     return (parts[0] not in SKIP_DIRS and not any(p.startswith('.') for p in parts[:-1])
-            and not review.ignored('/'.join(parts), review_ignores()))
+            and not review.excluded('/'.join(parts), review_ignores()))  # the reviewer's one rule: SKILL.md, ignored, .gemini
 
 
 def review_ignores():
@@ -163,7 +163,7 @@ def review_ignores():
 
 
 def get_all_agent_files():
-    """Every tracked agent .md file (is_agent_file skips docs, dot-directories and reviewer-ignored paths)."""
+    """Every tracked agent .md file (is_agent_file skips docs, dot-directories and what the reviewer excludes)."""
     return agent_files(tracked_regular_md())
 
 
@@ -368,10 +368,30 @@ def kept_lines(raw):
     return [line for line in raw[1:] if not line.strip() or line.lstrip().startswith('#')]
 
 
-def owned_lines(key, value, eol):
-    if key == 'contributors':
-        return [f'{key}:{eol}'] + [f'  - {yaml_scalar(c, plain=False)}{eol}' for c in value]  # quoted, as the repo writes them
-    return [f'{key}: {yaml_scalar(value)}{eol}']
+def inline_comments(raw):
+    """(comment on the key line, {contributor: its line as written}) for an owned field's lines. Located with YAML
+    marks, so a `#` inside a quoted value is never taken for a comment."""
+    node = review.yaml.compose('\n'.join(line.rstrip('\r') for line in raw), Loader=review._Loader)
+    key, value = node.value[0]
+    on_key_line = value.start_mark.line == 0 and value.end_mark.line == 0
+    start = value.end_mark.column if on_key_line else key.end_mark.column + 1 if value.start_mark.line > 0 else None
+    rest = raw[0].rstrip('\r')[start:] if start is not None else ''
+    comment = rest[rest.index('#'):] if rest.strip().startswith('#') else ''
+    items = {}
+    if isinstance(value, review.yaml.SequenceNode):
+        for item in value.value:
+            if isinstance(item, review.yaml.ScalarNode) and item.start_mark.line == item.end_mark.line:
+                items[item.value] = raw[item.start_mark.line]
+    return comment, items
+
+
+def owned_lines(key, value, eol, raw=None):
+    """A field's new lines. A comment on the key line is kept, and so is the line of a contributor already listed."""
+    comment, items = inline_comments(raw) if raw else ('', {})
+    comment = f' {comment}' if comment else ''
+    if key == 'contributors':  # new names quoted, as the repo writes them
+        return [f'{key}:{comment}{eol}'] + [items.get(c) or f'  - {yaml_scalar(c, plain=False)}{eol}' for c in value]
+    return [f'{key}: {yaml_scalar(value)}{comment}{eol}']
 
 
 def build_content(content, agent, old, new):
@@ -384,7 +404,7 @@ def build_content(content, agent, old, new):
     end = 1 + sum(len(raw) for raw in fields.values())  # index of the closing `---`
     frontmatter = []
     for key, raw in fields.items():
-        frontmatter += owned_lines(key, new[key], eol) + kept_lines(raw) if key in new and new[key] != old.get(key) else raw
+        frontmatter += owned_lines(key, new[key], eol, raw) + kept_lines(raw) if key in new and new[key] != old.get(key) else raw
     for key in OWNED_FIELDS:
         if key in new and key not in fields:
             frontmatter += owned_lines(key, new[key], eol)

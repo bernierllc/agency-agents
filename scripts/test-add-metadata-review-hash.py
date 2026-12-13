@@ -77,6 +77,14 @@ def check_cases():
             failures.append(f"case {label}: a line it does not own changed")
     if owned_values(cases["comments on owned values"]) != {"version": "1.0.0", "contributors": ["helper"]}:
         failures.append("comments were read as part of owned values")
+    # comments on owned lines survive: on the key line, and on a contributor that stays listed
+    text = ("---\n" + base + "division: stale # division rationale\nversion: \"1 # not a comment\"\n"
+            "contributors: # from git\n  - helper # previous\n---\nbody\n")
+    out = rewrite(text, dict(division="engineering", version="2.0.0", contributors=["helper", "new"]))
+    for line in ("division: engineering # division rationale", "version: 2.0.0", "contributors: # from git",
+                 "  - helper # previous"):
+        if line not in out.split("\n"):
+            failures.append(f"case owned-line comments: {line!r} missing from the rewrite")
     for label, text in {"duplicate owned key": "---\n" + base + "division: a\ndivision: b\n---\n",
                         "duplicate key": "---\n" + base + "tools: a\ntools: b\n---\n"}.items():
         try:
@@ -121,7 +129,7 @@ def main():
         failures.append("fixture")
     failures += check_cases()
     for rel, want in {"engineering/engineering-x.md": True, "engineering/.private/x.md": False, ".claude/x.md": False,
-                      "examples/x.md": False}.items():
+                      "examples/x.md": False, "engineering/example-skill/SKILL.md": False}.items():
         if meta.is_agent_file(str(ROOT / rel)) != want:
             failures.append(f"is_agent_file({rel}) is not {want}")
     ignores = meta.review_ignores
