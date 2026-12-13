@@ -369,18 +369,21 @@ def field_node(raw):
     if re.match(r'\s*\?(\s|$)', raw[0]):  # an explicit `?` key: its value is not on the key's lines
         raise review.FrontmatterError(f"cannot locate the value of {raw[0].strip()!r} on its own; write it as `key: value`")
     try:
-        return review.yaml.compose('\n'.join(line.rstrip('\r') for line in raw) + '\n', Loader=review._Loader).value[0][1]
+        top = review.yaml.compose('\n'.join(line.rstrip('\r') for line in raw) + '\n', Loader=review._Loader)
+        if top.flow_style:  # `{name: N, author: A}`: this line holds other fields too
+            raise review.FrontmatterError("a metadata field shares its line with other fields; write each field as `key: value` on its own line")
+        return top.value[0][1]
     except (review.yaml.YAMLError, AttributeError, IndexError) as exc:
         raise review.FrontmatterError(f"cannot locate the value of {raw[0].strip()!r} on its own; write it as `key: value`") from exc
 
 
 def as_written(raw, value):
-    """A plain number (`author: 00123`, a list item `- 42`) as the text written, so a handle keeps its leading zeroes;
-    anything else as YAML read it."""
+    """A plain scalar YAML reads as something other than text (`author: 00123`, `2020-12-01`, `true`, a list item
+    `- 42`) as the text written, so a handle keeps its spelling; text and empty values as YAML read them."""
     def text(node, v):
-        number = isinstance(v, (int, float)) and not isinstance(v, bool)
-        return node.value if number and isinstance(node, review.yaml.ScalarNode) else v
-    if not isinstance(value, (int, float, list)) or isinstance(value, bool):
+        plain = isinstance(node, review.yaml.ScalarNode) and node.style is None
+        return node.value if plain and v is not None and not isinstance(v, str) else v
+    if value is None or isinstance(value, str) or (isinstance(value, list) and all(isinstance(c, str) for c in value)):
         return value
     node = field_node(raw)
     if isinstance(value, list):
@@ -512,21 +515,22 @@ def process_file(filepath, incremental_since=None):
 # ---------------------------------------------------------------------------
 
 def process_all(files, mode_of):
-    """Process each file; return (updated count, errors). One bad file does not stop the others."""
-    count, errors = 0, []
+    """Process each file; return (paths rewritten, errors). One bad file does not stop the others."""
+    written, errors = [], []
     for filepath in files:
         rel = os.path.relpath(filepath, REPO_ROOT)
         try:
             if process_file(filepath, incremental_since=mode_of(filepath)):
-                count += 1
+                written.append(rel)
                 print(f"  Updated: {rel}")
         except review.FrontmatterError as exc:
             errors.append(f"{rel}: {exc}")
-    return count, errors
+    return written, errors
 
 
 def main():
     full_mode = '--full' in sys.argv
+    fail_on_write = '--fail-on-write' in sys.argv  # the pre-push hook: a rewrite stops the push until it is committed
     review_ignores()  # a bad .agent-review-ignore stops every scan, even one with nothing to select
 
     head_sha = get_head_sha()
@@ -542,23 +546,26 @@ def main():
         else:
             print("No .metadata-scan-cursor found — running full scan...")
         files = get_all_agent_files()
-        count, errors = process_all(files, lambda _: None)
+        written, errors = process_all(files, lambda _: None)
     else:
         print(f"Incremental scan since {cursor_sha[:12]}...")
         # New files get a full scan, changed files get incremental
         new_files = set(get_new_agent_files(cursor_sha))
         files = sorted(set(get_changed_agent_files(cursor_sha)) | new_files)
-        count, errors = process_all(files, lambda f: None if f in new_files else cursor_sha)
+        written, errors = process_all(files, lambda f: None if f in new_files else cursor_sha)
 
     if errors:
         # The cursor stays put so the next run retries these files.
         print("\nadd-metadata: frontmatter this script will not rewrite (cursor not advanced):\n  " + "\n  ".join(errors),
               file=sys.stderr)
         sys.exit(1)
-    print(f"\nDone! Updated {count}/{len(files)} agent files.")
-    if count:
+    print(f"\nDone! Updated {len(written)}/{len(files)} agent files.")
+    if written:
         # not committed yet: the next run scans the same range again (the rewrite is idempotent)
         print("Cursor not advanced: commit the updated files, then run again.")
+        if fail_on_write:
+            print("add-metadata: metadata updated in:\n  " + "\n  ".join(written), file=sys.stderr)
+            sys.exit(1)
         return
     write_cursor(head_sha)
     print(f"Cursor saved: {head_sha[:12]}")

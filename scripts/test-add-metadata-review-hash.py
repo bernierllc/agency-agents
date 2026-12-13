@@ -187,24 +187,33 @@ def check_cases():
     except review.FrontmatterError as exc:
         failures.append(f"case reserved strings: {exc}")
     # a plain number is the text as written: a digits-only handle keeps its leading zeroes, a short version its form
-    text = "---\n" + base + "author: 00123\ncontributors:\n  - 42\nversion: 1.0\ndivision: stale\n---\nbody\n"
+    text = ("---\n" + base + "author: 00123\ncontributors:\n  - 42\n  - 2020-12-01\n  - true\nversion: 1.0\n"
+            "source: 2020-12-01\ndivision: stale\n---\nbody\n")
     try:
-        want = dict(author="00123", contributors=["42"], version="1.0", division="stale")
+        want = dict(author="00123", contributors=["42", "2020-12-01", "true"], version="1.0", source="2020-12-01",
+                    division="stale")
         if owned_values(text) != want:
             failures.append(f"case numeric handle: read as {owned_values(text)}")
         out = rewrite(text, dict(division="engineering"))
-        if "author: 00123\ncontributors:\n  - 42\nversion: 1.0\ndivision: engineering\n" not in out:
+        if "author: 00123\ncontributors:\n  - 42\n  - 2020-12-01\n  - true\nversion: 1.0\nsource: 2020-12-01\ndivision: engineering\n" not in out:
             failures.append(f"case numeric handle: rewritten as {out!r}")
     except review.FrontmatterError as exc:
         failures.append(f"case numeric handle: {exc}")
-    # flow frontmatter shares one line among its fields: refused with a FrontmatterError, never an IndexError
-    try:
-        rewrite("---\n{name: N, division: stale, description: D}\n---\nbody\n", dict(division="engineering"))
-        failures.append("case flow frontmatter: rewritten")
+    # flow frontmatter shares one line among its fields: refused with a FrontmatterError, never an IndexError or
+    # another field's value
+    for flow in ("{name: N, division: stale, description: D}", "{name: N, description: D, author: 00123}"):
+        try:
+            rewrite("---\n" + flow + "\n---\nbody\n", dict(division="engineering"))
+            failures.append(f"case flow frontmatter {flow}: rewritten")
+        except review.FrontmatterError:
+            pass
+        except Exception as exc:  # noqa: BLE001 - the failure under test is a non-FrontmatterError escaping
+            failures.append(f"case flow frontmatter {flow}: {type(exc).__name__}: {exc}")
+    flow = "---\n{name: N, description: D, author: 00123}\n---\n"
+    try:  # a numeric field on a flow line is never read as another field's value
+        failures.append(f"case flow numeric author: read as {owned_values(flow)}")
     except review.FrontmatterError:
         pass
-    except Exception as exc:  # noqa: BLE001 - the failure under test is a non-FrontmatterError escaping
-        failures.append(f"case flow frontmatter: {type(exc).__name__}: {exc}")
     # frontmatter the reviewer refuses (anchors could tie an owned value to another field) is never rewritten
     for label, text in {"anchor on an owned value used elsewhere": "---\n" + base + "source: &s here\ntools: *s\n---\n"}.items():
         try:
@@ -230,11 +239,20 @@ def check_cursor():
             if "running full scan" not in out.getvalue() or cursor.read_text().strip() != meta.get_head_sha():
                 failures.append(f"pruned cursor: {out.getvalue()!r}, cursor {cursor.read_text().strip()}")
             cursor.write_text(gone + "\n")
-            meta.process_all = lambda files, mode_of: (1, [])
+            meta.process_all = lambda files, mode_of: (["engineering/x.md"], [])
             with contextlib.redirect_stdout(io.StringIO()):
                 meta.main()
             if cursor.read_text().strip() != gone:
                 failures.append("a scan that wrote files advanced the cursor")
+            sys.argv = ["add-metadata.py", "--fail-on-write"]  # the pre-push hook's run: a rewrite fails it
+            err = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                    meta.main()
+                failures.append("--fail-on-write exited 0 after writing")
+            except SystemExit as exc:
+                if not exc.code or "engineering/x.md" not in err.getvalue():
+                    failures.append(f"--fail-on-write: exit {exc.code}, {err.getvalue()!r}")
         finally:
             meta.CURSOR_FILE, meta.get_all_agent_files, meta.process_all, sys.argv = saved
     return failures

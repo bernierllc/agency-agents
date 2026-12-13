@@ -438,6 +438,13 @@ def git_md(*pathspecs):
     return [p for p in out.split("\0") if p]
 
 
+@functools.cache
+def listed_names():
+    """Every path git lists, by git's spelling. Not a per-path pathspec: git precomposes the pathspec, so an index
+    entry committed decomposed (precomposition off) would never match it."""
+    return {git_spelling(p) for p in git_md(":/")}
+
+
 def walk_md(top, base):
     """Outside git: .md files below top, relative to base. Linked directories are never entered."""
     return sorted(os.path.relpath(os.path.join(d, f), base).replace(os.sep, "/")
@@ -467,7 +474,7 @@ def select(paths, all_files, root, base):
             rels += [q for q in git_md(spec(rel)) if q.endswith(".md") and not below_ignored_link(q)] if root else walk_md(p, base)
         elif not os.path.lexists(p):
             die(f"no such file or directory: {given}")
-        elif root and git_spelling(rel) not in git_md(spec(rel)):  # exact: a pathspec also lists what is tracked below a link
+        elif root and git_spelling(rel) not in listed_names():  # exact: a pathspec also lists what is tracked below a link
             print(f"agent-definition-reviewer: skipped {given}: git-ignored", file=sys.stderr)
         else:
             rels.append(rel)
@@ -519,7 +526,8 @@ def parse_ignores(data, where, strict=True):
 
 
 def ignored(rel, patterns):
-    return any(fnmatch.fnmatch(rel, pat) for pat in patterns)
+    """By git's spelling of both sides, so a name and an ignore entry that differ only in Unicode form agree."""
+    return any(fnmatch.fnmatch(git_spelling(rel), git_spelling(pat)) for pat in patterns)
 
 
 def working_rules(base):
