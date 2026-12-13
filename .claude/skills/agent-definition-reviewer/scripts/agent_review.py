@@ -295,27 +295,40 @@ def repo_root():
 
 @functools.cache
 def precomposed():
+    """macOS with core.precomposeUnicode: git lists new names in Unicode NFC, while an older index entry and the disk
+    may keep another form of the same name (APFS and HFS+ open either). Elsewhere the two forms are distinct names."""
+    if sys.platform != "darwin" or GIT_CWD is None:
+        return False
     r = subprocess.run(["git", "config", "--type=bool", "core.precomposeUnicode"], capture_output=True, cwd=GIT_CWD)
-    return GIT_CWD is not None and r.stdout.strip() == b"true"
+    return r.stdout.strip() == b"true"
 
 
 def git_spelling(rel):
     return unicodedata.normalize("NFC", rel) if precomposed() else rel
 
 
-def blob(rev, path):
-    """The entry's bytes at `rev` ("" is the index), or None when it is not there (a symlink's bytes are its target)."""
-    r = subprocess.run(["git", "show", f":0:{path}" if rev == "" else f"{rev}:{path}"], capture_output=True, cwd=GIT_CWD)
-    return r.stdout if r.returncode == 0 else None
+def blob(oid):
+    """An object's bytes (a symlink's are its target). By id, never by path: git precomposes a path it is given, so an
+    entry committed decomposed could not be read by its own name."""
+    r = subprocess.run(["git", "cat-file", "blob", oid], capture_output=True, cwd=GIT_CWD)
+    if r.returncode != 0:
+        die(f"git cat-file blob {oid} failed: {r.stderr.decode('utf-8', 'replace').strip()}")
+    return r.stdout
 
 
 REGULAR = {"100644", "100755"}  # git modes of a regular file (120000 is a symlink, 160000 a submodule)
 
 
 def modes(rev):
-    """{path: git mode} at `rev` ("" is the index)."""
-    out = git("ls-files", "-s", "-z") if rev == "" else git("ls-tree", "-r", "-z", rev)  # mode ... \tpath
-    return {e.split("\t", 1)[1]: e.split(" ", 1)[0] for e in out.split("\0") if e}
+    """{path: (git mode, object id)} at `rev` ("" is the index, where an unmerged path is absent)."""
+    entries = {}
+    for e in (git("ls-files", "-s", "-z") if rev == "" else git("ls-tree", "-r", "-z", rev)).split("\0"):
+        if e:
+            head, path = e.split("\t", 1)
+            f = head.split()  # ls-files: mode oid stage; ls-tree: mode type oid
+            if rev != "" or f[2] == "0":
+                entries[path] = (f[0], f[1] if rev == "" else f[2])
+    return entries
 
 
 def decode(data):
@@ -405,44 +418,40 @@ def diffed_files(diff_args, rev, base, parents=()):
     rules, here = ignore_rules(rev), modes(rev)
     base_modes, parent_modes = (modes(base) if base else {}), [modes(p) for p in parents]
 
-    def prior(r, mode_of, r_rules, path):
+    def prior(side, r_rules, path):
+        mode, oid = side.get(path, (None, None))
         # never checked as an agent on that side: not a regular file there, or excluded by that side's own rules
-        if r_rules is None or mode_of.get(path) not in REGULAR or excluded(path, r_rules):
+        if r_rules is None or mode not in REGULAR or excluded(path, r_rules):
             return None
-        return decode(blob(r, path))
+        return decode(blob(oid))
 
     out = []
     for new, old, added in entries:
-        if skipped(new, rules) or here.get(new) == "160000":  # never read what is not checked (a submodule is no file)
+        mode, oid = here.get(new, (None, None))
+        if skipped(new, rules) or mode == "160000":  # never read what is not checked (a submodule is no file)
             continue
         if in_gemini(new):
             out.append((new, None, [], new))  # noted, never read
             continue
-        text = LINK if here.get(new) == "120000" else blob(rev, new)
-        if text is None:
+        if oid is None:
             die(f"cannot read {new} at {rev or 'the index'}")
-        priors = [None if added or base is None else prior(base, base_modes, base_rules, old)]
-        priors += [prior(p, m, r, new) for p, m, r in zip(parents, parent_modes, parent_rules)]
+        text = LINK if mode == "120000" else blob(oid)
+        priors = [None if added or base is None else prior(base_modes, base_rules, old)]
+        priors += [prior(m, r, new) for m, r in zip(parent_modes, parent_rules)]
         out.append((new, text, priors, new))
     return out
 
 
-def spec(rel):
-    """The pathspec naming exactly one root-relative path (`.` is the whole tree)."""
-    return ":/" if rel == "." else f":(top,literal){rel}"
-
-
-def git_md(*pathspecs):
-    """Root-relative paths git lists for the pathspecs: tracked, or untracked and not git-ignored."""
-    out = git("ls-files", "-z", "--full-name", "--cached", "--others", "--exclude-standard", "--deduplicate", "--", *pathspecs)
-    return [p for p in out.split("\0") if p]
-
-
-@functools.cache
-def listed_names():
-    """Every path git lists, by git's spelling. Not a per-path pathspec: git precomposes the pathspec, so an index
-    entry committed decomposed (precomposition off) would never match it."""
-    return {git_spelling(p) for p in git_md(":/")}
+def listed():
+    """{git's spelling: the path as git lists it} for every root-relative path git lists: tracked, or untracked and
+    not git-ignored. One listing, matched by spelling, never a per-path pathspec: git precomposes a pathspec, so it
+    misses an entry committed decomposed (before precomposition was enabled)."""
+    out = git("ls-files", "-z", "--full-name", "--cached", "--others", "--exclude-standard", "--deduplicate", ":/")
+    names = {}
+    for p in out.split("\0"):
+        if p:
+            names.setdefault(git_spelling(p), p)  # a decomposed entry and its composed untracked twin are one file
+    return names
 
 
 def walk_md(top, base):
@@ -456,12 +465,15 @@ def select(paths, all_files, root, base):
     """Base-relative paths for --all and each named path, in order. A named path below a linked directory, or a named
     linked directory, is returned as is (classified as a link, never listed or opened); a named file git ignores is
     skipped, as --all skips it."""
+    names = listed() if root else {}
+
     def below_ignored_link(rel):
         parts = Path(rel).parts
         link = next((i for i in range(1, len(parts)) if os.path.islink(base.joinpath(*parts[:i]))), None)
-        return root and link is not None and git_spelling(Path(*parts[:link]).as_posix()) not in git_md(spec(Path(*parts[:link]).as_posix()))
+        return root and link is not None and git_spelling(Path(*parts[:link]).as_posix()) not in names
 
-    rels = [r for r in (git_md("*.md") if root else walk_md(os.getcwd(), base)) if not below_ignored_link(r)] if all_files else []
+    md = [p for p in names.values() if p.endswith(".md")] if root else walk_md(os.getcwd(), base)
+    rels = [r for r in md if not below_ignored_link(r)] if all_files else []
     for given in paths:
         rel = repo_path(given, base)
         p = base / rel
@@ -471,10 +483,11 @@ def select(paths, all_files, root, base):
             else:
                 rels.append(rel)
         elif p.is_dir() and not p.is_symlink():
-            rels += [q for q in git_md(spec(rel)) if q.endswith(".md") and not below_ignored_link(q)] if root else walk_md(p, base)
+            below = "" if rel == "." else git_spelling(rel) + "/"
+            rels += [q for k, q in names.items() if k.startswith(below) and q.endswith(".md") and not below_ignored_link(q)] if root else walk_md(p, base)
         elif not os.path.lexists(p):
             die(f"no such file or directory: {given}")
-        elif root and git_spelling(rel) not in listed_names():  # exact: a pathspec also lists what is tracked below a link
+        elif root and git_spelling(rel) not in names:  # exact: a pathspec also lists what is tracked below a link
             print(f"agent-definition-reviewer: skipped {given}: git-ignored", file=sys.stderr)
         else:
             rels.append(rel)
@@ -502,11 +515,11 @@ def ignore_rules(rev, strict=True):
     """The ignore patterns at `rev` ("" is the index). An entry there that is not a regular UTF-8 file dies, or with
     strict=False returns None (that side has no usable rules)."""
     entries = modes(rev)
-    mode = entries.get(IGNORE_FILE)
+    mode, oid = entries.get(IGNORE_FILE, (None, None))
     where = rev or "the index"
     if (mode is not None and mode not in REGULAR) or any(p.startswith(IGNORE_FILE + "/") for p in entries):
         return bad_ignores(f"it is not a regular file at {where}", strict)
-    return parse_ignores(blob(rev, IGNORE_FILE) if mode else None, where, strict)
+    return parse_ignores(blob(oid) if mode else None, where, strict)
 
 
 def bad_ignores(why, strict):

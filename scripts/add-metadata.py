@@ -322,6 +322,8 @@ def to_github_handle(name):
 sys.path.insert(0, os.path.join(REPO_ROOT, '.claude', 'skills', 'agent-definition-reviewer', 'scripts'))
 import agent_review as review  # noqa: E402
 
+review.GIT_CWD = REPO_ROOT  # the reviewer's git context: its exclusion rule reads this repo's core.precomposeUnicode
+
 OWNED_FIELDS = ('version', 'author', 'contributors', 'source', 'division')
 
 
@@ -345,14 +347,13 @@ def parse_front_matter(content):
     agent = review.read_agent(content)
     if agent is None:
         return None
-    values = {}
+    values, nodes = {}, owned_nodes(agent)
     for key in OWNED_FIELDS:
         if key not in agent.data:
             continue
-        value = agent.data[key]
+        value = as_written(nodes[key][1], agent.data[key])
         if key == 'contributors' and value is None:  # `contributors:` alone, as this script once wrote an empty list
             value = []
-        value = as_written(agent.fields[key], value)
         if key == 'contributors' and isinstance(value, str):
             value = [c.strip() for c in value.split(',') if c.strip()]
         ok = all(isinstance(c, str) for c in value) if key == 'contributors' and isinstance(value, list) else isinstance(value, str)
@@ -362,50 +363,49 @@ def parse_front_matter(content):
     return agent, values
 
 
-def field_node(raw):
-    """The YAML node of a field's value, composed from the field's own lines."""
-    if not raw:  # flow frontmatter (`{name: N, division: D}`): the field shares its line with others
-        raise review.FrontmatterError("a metadata field shares its line with other fields; write each field as `key: value` on its own line")
-    if re.match(r'\s*\?(\s|$)', raw[0]):  # an explicit `?` key: its value is not on the key's lines
-        raise review.FrontmatterError(f"cannot locate the value of {raw[0].strip()!r} on its own; write it as `key: value`")
-    try:
-        top = review.yaml.compose('\n'.join(line.rstrip('\r') for line in raw) + '\n', Loader=review._Loader)
-        if top.flow_style:  # `{name: N, author: A}`: this line holds other fields too
-            raise review.FrontmatterError("a metadata field shares its line with other fields; write each field as `key: value` on its own line")
-        return top.value[0][1]
-    except (review.yaml.YAMLError, AttributeError, IndexError) as exc:
-        raise review.FrontmatterError(f"cannot locate the value of {raw[0].strip()!r} on its own; write it as `key: value`") from exc
+def owned_nodes(agent):
+    """{owned key: (key node, value node)} from the whole frontmatter as the reviewer composes it, so a value is read
+    in its mapping's context, never reparsed from its own lines. Raises review.FrontmatterError for flow frontmatter
+    (`{name: N, author: A}`, on one line or several) and an explicit `?` key: fields not written as `key: value` on
+    their own lines are never rewritten."""
+    fm_lines = [line.rstrip('\r') for raw in agent.fields.values() for line in raw]
+    top = review.yaml.compose(review.yaml_text(fm_lines), Loader=review._Loader)  # read_agent already loaded it
+    nodes = {k.value: (k, v) for k, v in top.value if k.value in OWNED_FIELDS}
+    if top.flow_style:
+        raise review.FrontmatterError("the frontmatter is a flow mapping (`{...}`); write each field as `key: value` on its own line")
+    for key, (k, _) in nodes.items():  # `key: value`: the colon follows the key on its line (not an explicit `?` key)
+        if not fm_lines[k.end_mark.line][k.end_mark.column:].lstrip().startswith(':'):
+            raise review.FrontmatterError(f"cannot locate the value of {key!r}; write it as `{key}: value`")
+    return nodes
 
 
-def as_written(raw, value):
-    """A plain scalar YAML reads as something other than text (`author: 00123`, `2020-12-01`, `true`, a list item
-    `- 42`) as the text written, so a handle keeps its spelling; text and empty values as YAML read them."""
-    def text(node, v):
-        plain = isinstance(node, review.yaml.ScalarNode) and node.style is None
-        return node.value if plain and v is not None and not isinstance(v, str) else v
-    if value is None or isinstance(value, str) or (isinstance(value, list) and all(isinstance(c, str) for c in value)):
-        return value
-    node = field_node(raw)
+def as_written(node, value):
+    """A plain scalar YAML reads as something other than text (`author: 00123`, `2020-12-01`, `true`, `null`, a list
+    item `- 42`) as the text written, so a handle keeps its spelling; text and an empty value (`author:`) as YAML read
+    them."""
+    def text(n, v):
+        plain = isinstance(n, review.yaml.ScalarNode) and n.style is None and n.value != ''
+        return n.value if plain and not isinstance(v, str) else v
     if isinstance(value, list):
         return [text(n, v) for n, v in zip(node.value, value)] if isinstance(node, review.yaml.SequenceNode) else value
     return text(node, value)
 
 
-def value_end(raw):
-    """Index of the first line after an owned field's value, from YAML's end mark (read with the final newline, as the
-    reviewer reads it). Lines from there on are blank or comments: YAML reads them as no part of the value."""
-    node = field_node(raw)
+def value_end(key_node, node):
+    """Lines from an owned field's key line to the first line after its value, from YAML's end mark (read with the
+    final newline, as the reviewer reads it). Lines from there on are blank or comments: YAML reads them as no part
+    of the value."""
     while isinstance(node, (review.yaml.SequenceNode, review.yaml.MappingNode)) and not node.flow_style and node.value:
         node = node.value[-1][1] if isinstance(node, review.yaml.MappingNode) else node.value[-1]
-    return node.end_mark.line + (1 if node.end_mark.column else 0)
+    return node.end_mark.line + (1 if node.end_mark.column else 0) - key_node.start_mark.line
 
 
-def kept_lines(raw):
+def kept_lines(raw, nodes):
     """The lines a rewrite keeps after an owned field's new value: blank lines inside the old value, then every line
     after it as written (a comment introducing the next field, say). Raises review.FrontmatterError when a `#` appears
     anywhere from the key line to the value's end: whether it is a comment or text is YAML's call, and a rewrite must
     neither drop a comment nor turn text into one, so such a field is fixed by hand."""
-    n = value_end(raw)
+    n = value_end(*nodes)
     if any('#' in line for line in raw[:n]):
         key = raw[0].split(':', 1)[0].strip().strip('\'"')
         raise review.FrontmatterError(f"frontmatter key {key!r} has a '#' in its value or a comment on its lines; "
@@ -425,13 +425,13 @@ def build_content(content, agent, old, new):
     """Rewrite only the owned fields whose value changed, in place (new ones go before the closing `---`). Every other
     byte of the file, including line endings, stays as written: review hashes cover it. Raises
     review.FrontmatterError unless the result reads back with only those values changed and the same review hash."""
-    fields = agent.fields
+    fields, nodes = agent.fields, owned_nodes(agent)
     lines = content.split('\n')
     eol = '\r' if lines[0].endswith('\r') else ''
     end = 1 + sum(len(raw) for raw in fields.values())  # index of the closing `---`
     frontmatter = []
     for key, raw in fields.items():
-        frontmatter += owned_lines(key, new[key], eol) + kept_lines(raw) if key in new and new[key] != old.get(key) else raw
+        frontmatter += owned_lines(key, new[key], eol) + kept_lines(raw, nodes[key]) if key in new and new[key] != old.get(key) else raw
     for key in OWNED_FIELDS:
         if key in new and key not in fields:
             frontmatter += owned_lines(key, new[key], eol)

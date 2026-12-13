@@ -214,6 +214,21 @@ def check_cases():
         failures.append(f"case flow numeric author: read as {owned_values(flow)}")
     except review.FrontmatterError:
         pass
+    flow = "---\n{name: N,\n  author: 00123,\n  description: D}\n---\n"
+    try:  # a flow mapping over several lines is refused too: its field lines are not `key: value` lines
+        failures.append(f"case multi-line flow frontmatter: read as {owned_values(flow)}")
+    except review.FrontmatterError:
+        pass
+    # a plain null spelling is the text as written; only an empty value is none
+    text = "---\n" + base + "author: null\ncontributors: [null, 123]\nsource: ~\n---\nbody\n"
+    try:
+        want = dict(author="null", contributors=["null", "123"], source="~")
+        if owned_values(text) != want:
+            failures.append(f"case null spellings: read as {owned_values(text)}")
+        if owned_values("---\n" + base + "contributors: null\n---\n") != dict(contributors=["null"]):
+            failures.append("case scalar null contributors: read as an empty list")
+    except review.FrontmatterError as exc:
+        failures.append(f"case null spellings: {exc}")
     # frontmatter the reviewer refuses (anchors could tie an owned value to another field) is never rewritten
     for label, text in {"anchor on an owned value used elsewhere": "---\n" + base + "source: &s here\ntools: *s\n---\n"}.items():
         try:
@@ -222,6 +237,33 @@ def check_cases():
         except review.FrontmatterError:
             pass
     return failures
+
+
+def check_unicode_ignore():
+    """On macOS with core.precomposeUnicode, an .agent-review-ignore entry excludes a file in either Unicode spelling,
+    as the reviewer does: the scanner runs the reviewer's rule in this repository's git context."""
+    if sys.platform != "darwin":
+        return []
+    import shutil
+    import subprocess
+    import unicodedata
+    nfc = "caf\u00e9.md"
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        shutil.copytree(ROOT / "scripts", root / "scripts")
+        shutil.copytree(ROOT / ".claude/skills/agent-definition-reviewer", root / ".claude/skills/agent-definition-reviewer")
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        subprocess.run(["git", "config", "core.precomposeUnicode", "true"], cwd=root, check=True)
+        (root / "engineering").mkdir()
+        (root / "engineering" / nfc).write_text("---\nname: N\ndescription: D\n---\n")
+        (root / ".agent-review-ignore").write_text(unicodedata.normalize("NFD", "engineering/" + nfc) + "\n")
+        code = ("import importlib.util, sys; s = importlib.util.spec_from_file_location('m', sys.argv[1]); "
+                "m = importlib.util.module_from_spec(s); s.loader.exec_module(m); print(m.is_agent_file(sys.argv[2]))")
+        r = subprocess.run([sys.executable, "-I", "-c", code, str(root / "scripts/add-metadata.py"),
+                            str(root / "engineering" / nfc)], cwd=tempfile.gettempdir(), capture_output=True, text=True)
+        if r.stdout.strip() != "False":
+            return [f"unicode ignore: a decomposed ignore entry did not exclude the composed file: {r.stdout}{r.stderr}"]
+    return []
 
 
 def check_cursor():
@@ -281,6 +323,7 @@ def main():
         failures.append("fixture")
     failures += check_cases()
     failures += check_cursor()
+    failures += check_unicode_ignore()
     for rel, want in {"engineering/engineering-x.md": True, "engineering/.private/x.md": False, ".claude/x.md": False,
                       "examples/x.md": False, "engineering/example-skill/SKILL.md": False}.items():
         if meta.is_agent_file(str(ROOT / rel)) != want:
