@@ -16,7 +16,7 @@ if [ ! -f "$SCRIPT" ]; then
 fi
 
 echo "pre-push: Running incremental metadata scan..."
-python3 "$SCRIPT"
+python3 "$SCRIPT" || { echo "pre-push: add-metadata.py failed; push aborted." >&2; exit 1; }
 
 # If the script updated any files, stage and commit them
 CHANGED=$(git diff --name-only -- '*.md')
@@ -25,8 +25,12 @@ if [ -n "$CHANGED" ]; then
     echo "$CHANGED"
     echo ""
     echo "pre-push: Auto-staging updated agent metadata..."
-    git add $CHANGED
-    git commit -m "chore: update agent metadata (pre-push hook)"
+    git add -u -- '*.md'
+    # A rejected commit (for example the agent-definition-reviewer pre-commit hook) must stop the push.
+    git commit -m "chore: update agent metadata (pre-push hook)" || {
+        echo "pre-push: metadata commit failed (see above); push aborted. Fix it, commit, and push again." >&2
+        exit 1
+    }
     echo "pre-push: Metadata commit created. Push will include it."
 fi
 

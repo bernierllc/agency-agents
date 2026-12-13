@@ -9,7 +9,7 @@ checked: 2026-12-13
 
 ## Sources
 
-Each rule below cites one of these by its short id. Refresh re-reads every one of them.
+Each rule below cites one of these by its short id, or says `local guidance` where it is this skill's own judgment and no vendor page states it. Refresh re-reads every source.
 
 | id | page | what it is for |
 |---|---|---|
@@ -53,7 +53,7 @@ Each rule says what to look for and what to do. Apply the ones that fit the file
 12. **Absolute words are taken literally.** The model treats an instruction with "never" as absolute; if an action is allowed with care, say so ("ask before deleting files", not "never delete files") (claude-latest-model, Keep caution from piling up).
 13. **Remove instructions written to push older models harder.** Lines that tell the model to be more thorough, use tools more, "if in doubt, use X", or always delegate now cause over-exploration, over-triggering and extra subagents (claude-prompting, Overthinking; claude-latest-model, Review prompts designed for earlier models). Remove instructions to "think step by step" or to think less: effort controls thinking now, and prompt text does not stop it (claude-latest-model, Calibrate effort).
 14. **Remove instructions to write out reasoning in the response.** On the newest Claude models these can trigger a refusal (`reasoning_extraction`); reasoning belongs in thinking blocks (claude-latest-model, Safeguard refusals).
-15. **Cut generic advice the model already follows** (be thorough, write clean code, communicate clearly) and long lists of skills or tools the agent "knows". It costs context on every run and adds nothing. Keep what is specific to this agent: its domain rules, its checklist, its deliverable, its known pitfalls.
+15. **Cut generic advice the model already follows** (be thorough, write clean code, communicate clearly) and long lists of skills or tools the agent "knows". It costs context on every run and adds nothing (local guidance: no vendor page says this outright; refresh does not change it). Keep what is specific to this agent: its domain rules, its checklist, its deliverable, its known pitfalls.
 16. **Prefer the facts over the persona.** A one-sentence role helps (claude-prompting, Give Claude a role); paragraphs of personality, memory claims ("you remember past projects") and invented success metrics do not. Keep the role line, cut the rest unless it changes behaviour.
 17. **Review caution that has piled up.** Cautions whose reason no longer holds, blanket approval rules and "stop at the first error" conditions block autonomous work on current models (claude-latest-model, Keep caution from piling up). Keep the confirmation steps for risky or irreversible actions.
 18. **Do not add the ownership sentence by default.** "You are the owner of this codebase" makes current Claude models refactor beyond the task (claude-latest-model, Say who owns the code). Add it only to agents whose job is restructuring.
@@ -61,4 +61,4 @@ Each rule says what to look for and what to do. Apply the ones that fit the file
 ### File hygiene
 
 19. **Frontmatter must load**: `---` on line 1, `name` and `description` present, valid YAML, camelCase field names spelled as the platform documents them (claude-subagents). Flag unknown fields that look like misspelled real ones (`allowed_tools`, `max_turns` in a Claude file, `permission_mode`).
-20. **Keep the collection's own metadata.** Fields a repo adds for its own tooling (`version`, `author`, `source`, `division`, `emoji`, `vibe`) are ignored by Claude Code and are fine to keep.
+20. **Keep the collection's own metadata.** Fields a repo adds for its own tooling (`version`, `author`, `source`, `division`, `emoji`, `vibe`) are ignored by Claude Code and are fine to keep (local guidance: claude-subagents documents its fields but does not say what happens to others; check this on refresh).

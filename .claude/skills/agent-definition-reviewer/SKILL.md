@@ -25,7 +25,7 @@ reviewed_against: agent-guidance/2026-12-13   # the cache version it was reviewe
 reviewed_hash: sha256:3f9c0a1b2c3d4e5f        # hash of the content that was reviewed
 ```
 
-The hash covers the body and every frontmatter field except the stamp itself and bookkeeping fields (`version`, `author`, `contributors`, `source`, `division`, `color`, `emoji`, `vibe`). Values are compared with whitespace and quoting collapsed. So writing the stamp, bumping `version`, or a metadata script re-wrapping the description does not mark the file as changed; editing the description, tools or body does.
+The hash covers the body and every frontmatter field except the stamp itself and bookkeeping fields (`version`, `author`, `contributors`, `source`, `division`, `color`, `emoji`, `vibe`). `name` and `description` are read as YAML scalars (by `scripts/frontmatter.py`, a copy of claude-skills' shared reader) and compared with whitespace collapsed, so re-quoting or re-folding them is not a change, but a quote inside the value is content. Every other field is compared as written. A field is its `key:` line plus every line up to the next column-zero key, comments included. Trailing spaces, blank lines and the shared indent of its continuation lines are ignored, so moving a value onto the `key:` line is not a change, but any edit to `tools`, `mcpServers` or another structured field counts. So writing the stamp, bumping `version`, or a metadata script re-wrapping the description does not mark the file as changed; editing the description, tools or body does.
 
 `check` reports one status per definition:
 
@@ -35,6 +35,9 @@ The hash covers the body and every frontmatter field except the stamp itself and
 | `unreviewed` | no stamp | yes, when the commit changes its content |
 | `changed` | content differs from what was stamped | yes, when the commit changes its content |
 | `outdated` | unchanged, but stamped against an older cache version | no (shows in bulk checks) |
+| `malformed` | has `name` and `description` keys but they are not valid YAML scalars (unterminated quote, an escape YAML rejects, a block or flow list or mapping) or a key is repeated; or was an agent definition before this change and no longer reads as one (lost a `---` delimiter, `name` or `description`, or is no longer UTF-8) | yes (every mode) |
+
+Frontmatter delimiters are `---` at column zero; a BOM and CRLF line endings are fine, and `stamp` keeps both. `stamp` replaces the stamp lines where they are (or adds them before the closing `---`), so no other line changes field. A comment on a stamp line is not kept: `stamp` owns those two lines. It re-reads the file it would write and refuses to write one that would parse differently.
 
 ## Commands
 
@@ -49,7 +52,7 @@ agent_review.py cache                        # cache version and age; exit 1 whe
 agent_review.py cache --checked [--changed]  # record a refresh (see Refresh)
 ```
 
-A file is an agent definition when it is Markdown whose frontmatter has both `name` and `description` and it is not a `SKILL.md`. Paths matching a glob in `.agent-review-ignore` at the repo root (one per line, repo-relative, `#` comments) are skipped, as are git-ignored files. Exit codes: 0 nothing to do, 1 review or refresh needed, 2 usage or git error.
+A file is an agent definition when it is Markdown whose frontmatter has both `name` and `description` and it is not a `SKILL.md`. Paths matching a glob in `.agent-review-ignore` at the repo root (one per line, repo-relative, `#` comments) are skipped, as are git-ignored files. `--staged` reads the ignore file from the index and `--since` from `HEAD`, so an uncommitted ignore entry hides nothing from the hook or CI; `--since` also reads every file from `HEAD`, not the working tree. Exit codes: 0 nothing to do, 1 review or refresh needed, 2 usage or git error.
 
 ## Review workflow
 
@@ -78,9 +81,11 @@ Run when `cache` reports stale (`checked` 30 or more days ago), or when asked.
 3. Edit `guidance/cache.md` for every difference. Each rule keeps its source citation. Do not add rules from sources outside the table; propose a new source instead.
 4. Record the refresh:
    - nothing in the rules or formats changed: `cache --checked` (moves `checked` only, so stamped agents stay `ok`);
-   - something changed: `cache --checked --changed` (moves `version` too, so every stamped agent becomes `outdated` and shows in the next bulk check).
+   - something changed: `cache --checked --changed` (moves `version` too, so every stamped agent becomes `outdated` and shows in the next bulk check). A second change on the same day writes `YYYY-MM-DD.1`, `.2`, and so on, so agents stamped earlier that day still become `outdated`.
 5. If a page cannot be fetched, do not mark the cache checked; say which page failed.
-6. The cache lives in this skill directory. If the directory is committed to a repo, commit the refreshed file there. The upstream copy is `agent-definition-reviewer/guidance/cache.md` in the claude-skills repo; send the change there too so the next install starts current, with the skill's version bumped.
+6. The cache lives in this skill directory. If the directory is committed to a repo, commit the refreshed file there. The upstream copy is `agent-definition-reviewer/guidance/cache.md` in the claude-skills repo; send the change there too so the next install starts current. Upstream, that PR also:
+   - bumps `version` in this `SKILL.md` (patch for `--checked` only, minor for `--changed`) and the same version in `hooks.json` (`scripts/check-hook-versions.py` fails when they differ);
+   - regenerates the manifest with `python3 scripts/generate-manifest.py` (CI runs it with `--check`).
 
 ## Installing it in a repo
 
@@ -94,7 +99,7 @@ Run when `cache` reports stale (`checked` 30 or more days ago), or when asked.
    ```
 4. List anything that looks like an agent but is not one (examples, templates) in `.agent-review-ignore`.
 
-Existing definitions start `unreviewed` and block nothing until a commit changes their content. "Content" is the hash above, so commits that only touch bookkeeping fields (a metadata script's rewrite) or only move the file pass. A commit concluding a merge is not checked (the content came from elsewhere); `check --since` in CI still sees it. Sweep existing definitions with a bulk review when convenient.
+Existing definitions start `unreviewed` and block nothing until a commit changes their content. "Content" is the hash above, so commits that only touch bookkeeping fields (a metadata script's rewrite) or only move the file pass. In a commit concluding a merge, a file identical to its version in any merge parent passes (it was checked, or not, on that side); a conflict resolution matches no parent and is checked. Sweep existing definitions with a bulk review when convenient.
 
 ## Limits
 

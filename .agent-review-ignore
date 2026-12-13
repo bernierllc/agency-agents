@@ -1,5 +1,4 @@
 # Markdown with name + description frontmatter that is not an agent definition.
 # One glob per line, repo-relative; read by .claude/skills/agent-definition-reviewer.
-integrations/*
-examples/*
-strategy/*
+# List single files, not whole directories: integrations/ also holds runnable agents
+# (integrations/mcp-memory/backend-architect-with-memory.md). SKILL.md files are skipped already.
