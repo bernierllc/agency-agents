@@ -27,9 +27,6 @@ SKIP_DIRS = {'examples', 'strategy', 'integrations', '.github', 'scripts'}
 SKIP_FILES = {'README.md', 'CLAUDE.md', 'SECURITY.md', 'CONTRIBUTING.md', 'CONTRIBUTING_zh-CN.md', 'LICENSE', 'EXECUTIVE-BRIEF.md', 'QUICKSTART.md'}
 
 # GitHub username mapping (git name -> GitHub handle where known)
-METADATA_COMMIT = 'chore: update agent metadata (pre-push hook)'  # the subject scripts/hooks/pre-push commits with
-# the hook's own metadata commits are not edits to an agent: counting them would credit the pusher and bump versions
-NOT_METADATA_COMMITS = ('--invert-grep', '--fixed-strings', f'--grep={METADATA_COMMIT}')
 EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
 
 GITHUB_HANDLES = {
@@ -176,40 +173,52 @@ def get_original_author(filepath):
     return authors[-1] if authors and authors[-1] else 'Unknown'
 
 
-def get_all_contributors(filepath):
-    """Get all unique contributors to a file."""
-    rel = os.path.relpath(filepath, REPO_ROOT)
-    result = subprocess.run(
-        ['git', 'log', '--format=%an', *NOT_METADATA_COMMITS, '--', rel],
+def content_at(sha, rel):
+    """What the file means at a commit: its review hash when it is an agent, else its bytes (None when absent)."""
+    shown = subprocess.run(['git', 'show', f'{sha}:{rel}'], capture_output=True, cwd=REPO_ROOT)
+    if shown.returncode != 0:
+        return None
+    agent = review.read_agent_or_none(shown.stdout.decode('utf-8', 'replace'))
+    return review.content_hash(agent) if agent else shown.stdout
+
+
+def content_commits(filepath, since_sha=None):
+    """(sha, author) of the commits that changed the file's content, oldest first. Commits that only touch bookkeeping
+    fields (this script's metadata, a review stamp) are not edits, whatever their message: counting them would credit
+    whoever committed the metadata and bump the version on every run."""
+    rel = os.path.relpath(filepath, REPO_ROOT).replace(os.sep, '/')
+    log = subprocess.run(
+        ['git', 'log', '--reverse', '--format=%H%x09%an', *([f'{since_sha}..HEAD'] if since_sha else []), '--', rel],
         capture_output=True, text=True, cwd=REPO_ROOT, check=True
-    )
-    names = result.stdout.strip().split('\n')
-    seen = set()
-    unique = []
-    for name in names:
+    ).stdout
+    last = content_at(since_sha, rel) if since_sha else None
+    commits = []
+    for line in log.splitlines():
+        sha, author = line.split('\t', 1)
+        now = content_at(sha, rel)
+        if now != last:
+            commits.append((sha, author))
+        last = now
+    return commits
+
+
+def unique_authors(commits):
+    seen = []
+    for _, name in commits:
         name = name.strip()
         if name and name not in seen:
-            seen.add(name)
-            unique.append(name)
-    return unique
+            seen.append(name)
+    return seen
+
+
+def get_all_contributors(filepath):
+    """Get all unique contributors to a file's content, newest first."""
+    return unique_authors(reversed(content_commits(filepath)))
 
 
 def get_contributors_since(filepath, since_sha):
-    """Get contributors to a file since a given commit."""
-    rel = os.path.relpath(filepath, REPO_ROOT)
-    result = subprocess.run(
-        ['git', 'log', f'{since_sha}..HEAD', '--format=%an', *NOT_METADATA_COMMITS, '--', rel],
-        capture_output=True, text=True, cwd=REPO_ROOT, check=True
-    )
-    names = result.stdout.strip().split('\n')
-    seen = set()
-    unique = []
-    for name in names:
-        name = name.strip()
-        if name and name not in seen:
-            seen.add(name)
-            unique.append(name)
-    return unique
+    """Get contributors to a file's content since a given commit."""
+    return unique_authors(reversed(content_commits(filepath, since_sha)))
 
 
 def derive_version_from_history(filepath):
@@ -228,13 +237,7 @@ def derive_version_from_history(filepath):
     """
     rel = os.path.relpath(filepath, REPO_ROOT)
 
-    # Get commit SHAs oldest-first (reverse) that touched this file
-    result = subprocess.run(
-        # the pre-push hook's own metadata commits are not edits to the agent; counting them would bump on every run
-        ['git', 'log', '--format=%H', '--reverse', *NOT_METADATA_COMMITS, '--', rel],
-        capture_output=True, text=True, cwd=REPO_ROOT, check=True
-    )
-    shas = [s.strip() for s in result.stdout.strip().split('\n') if s.strip()]
+    shas = [sha for sha, _ in content_commits(filepath)]  # oldest first; metadata-only commits are not edits
 
     if len(shas) <= 1:
         return '1.0.0'
@@ -391,13 +394,7 @@ def build_content(content, agent, old, new):
 # File processing
 # ---------------------------------------------------------------------------
 
-def was_agent_at(sha, filepath):
-    rel = os.path.relpath(filepath, REPO_ROOT).replace(os.sep, '/')
-    shown = subprocess.run(['git', 'show', f'{sha}:{rel}'], capture_output=True, cwd=REPO_ROOT)  # absent: added since
-    return shown.returncode == 0 and review.read_agent_or_none(shown.stdout.decode('utf-8', 'replace')) is not None
-
-
-def process_file(filepath, incremental_since=None, cursor_sha=None):
+def process_file(filepath, incremental_since=None):
     """Add or update metadata on a single agent file. Returns True when it rewrote the file.
 
     If incremental_since is set, only merge in new contributors found
@@ -409,8 +406,6 @@ def process_file(filepath, incremental_since=None, cursor_sha=None):
 
     parsed = parse_front_matter(content)
     if parsed is None:
-        if cursor_sha and was_agent_at(cursor_sha, filepath):
-            raise review.FrontmatterError(f"was an agent definition at {cursor_sha[:12]} and no longer reads as one")
         print(f"  SKIP (not an agent definition): {os.path.relpath(filepath, REPO_ROOT)}")
         return False
     agent, old = parsed
@@ -469,13 +464,13 @@ def cursor_is_commit(sha):
     return subprocess.run(['git', 'cat-file', '-e', f'{sha}^{{commit}}'], capture_output=True, cwd=REPO_ROOT).returncode == 0
 
 
-def process_all(files, mode_of, cursor_sha=None):
+def process_all(files, mode_of):
     """Process each file; return (updated count, errors). One bad file does not stop the others."""
     count, errors = 0, []
     for filepath in files:
         rel = os.path.relpath(filepath, REPO_ROOT)
         try:
-            if process_file(filepath, incremental_since=mode_of(filepath), cursor_sha=cursor_sha):
+            if process_file(filepath, incremental_since=mode_of(filepath)):
                 count += 1
                 print(f"  Updated: {rel}")
         except review.FrontmatterError as exc:
@@ -504,7 +499,7 @@ def main():
         # New files get a full scan, changed files get incremental
         new_files = set(get_new_agent_files(cursor_sha))
         files = sorted(set(get_changed_agent_files(cursor_sha)) | new_files)
-        count, errors = process_all(files, lambda f: None if f in new_files else cursor_sha, cursor_sha)
+        count, errors = process_all(files, lambda f: None if f in new_files else cursor_sha)
 
     if errors:
         # The cursor stays put so the next run retries these files.
@@ -514,7 +509,7 @@ def main():
     print(f"\nDone! Updated {count}/{len(files)} agent files.")
     if count:
         # The edits are not committed yet; the next run (after they are) rescans the same range, finds nothing to
-        # change and only then moves the cursor, so a failed or abandoned metadata commit is never skipped.
+        # change and only then moves the cursor, so metadata edits nobody committed are never skipped.
         print("Cursor not moved: commit these edits, then run again.")
         return
     write_cursor(head_sha)

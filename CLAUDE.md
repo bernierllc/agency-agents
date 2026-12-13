@@ -76,8 +76,8 @@ tools: Read, Write, Edit, Bash       # optional
 
 Agent definitions are reviewed against current Claude, Codex and Gemini guidance by the `agent-definition-reviewer` skill, vendored at `.claude/skills/agent-definition-reviewer` (upstream: bernierllc/claude-skills; refresh with `aec install skill agent-definition-reviewer`). Its `SKILL.md` has the full workflow.
 
-- **When:** any commit that changes an agent's content (body, `name`, `description`, `tools`, other non-bookkeeping fields). Version bumps, contributor updates from `add-metadata.py`, and renames don't count, so the pre-push metadata commit never needs a review.
-- **Enforced by:** the skill's pre-commit hook (install per clone: `aec install skill agent-definition-reviewer`) and the `Agent Review` CI workflow (`check --since origin/main`). Both require a stamp whose hash matches the agent's content; a stamp against older guidance (`outdated`) does not block. If the hook rejects the pre-push metadata commit, the push stops.
+- **When:** any commit that changes an agent's content (body, `name`, `description`, `tools`, other non-bookkeeping fields). Version bumps, contributor updates from `add-metadata.py`, and renames don't count, so committing the pre-push hook's metadata edits never needs a review.
+- **Enforced by:** the skill's pre-commit hook (install per clone: `aec install skill agent-definition-reviewer`) and the `Agent Review` CI workflow (`check --since origin/main`). Both require a stamp whose hash matches the agent's content; a stamp against older guidance (`outdated`) does not block.
 - **How:** ask Claude to review the agent with the agent-definition-reviewer skill. It edits the file, bumps `version` per the table below, and stamps `reviewed_against` / `reviewed_hash`.
 - **Bulk:** `python3 .claude/skills/agent-definition-reviewer/scripts/agent_review.py check --all --paths-only` lists every agent needing a review. Agents that are `outdated` (stamped against older guidance) appear there but don't block commits.
 - **Guidance cache:** `.claude/skills/agent-definition-reviewer/guidance/cache.md`. Once it's 30 days old, the reviewer refetches the vendor pages before stamping. Commit the refreshed cache and send it upstream.
@@ -94,7 +94,7 @@ When modifying an agent, bump its `version` field using semver:
 | Add new capabilities, sections, or workflows | **minor** | `1.0.0` → `1.1.0` |
 | Rewrite personality, change core mission, or rename | **major** | `1.0.0` → `2.0.0` |
 
-**Rule**: If you modify an agent's `.md` file, bump the version. The pre-push hook will handle updating contributor metadata automatically.
+**Rule**: If you modify an agent's `.md` file, bump the version. The pre-push hook updates contributor metadata; commit its edits and push again.
 
 ## Metadata Script
 
@@ -110,9 +110,9 @@ python3 scripts/add-metadata.py --full
 
 The script stores its cursor in `.metadata-scan-cursor` (gitignored). On first run or with `--full`, it scans the entire git history. On subsequent runs, it only looks at files changed since the last scan.
 
-This runs automatically as a **pre-push hook** — you don't need to run it manually.
+It runs as a **pre-push hook** (install with `scripts/install-hooks.sh`, which writes a launcher, so later hook changes apply without reinstalling). When the scan updates any file, the hook stops the push and lists the files: review them, commit them with any message, and **push again**. The hook never stages or commits.
 
-It rewrites only the fields it owns (`version`, `author`, `contributors`, `source`, `division`); every other line of the frontmatter is written back exactly as it was, so its commits never change an agent's review hash. `scripts/test-add-metadata-review-hash.py` (run by the `Agent Review` workflow) checks that against every agent. It reads frontmatter with the vendored reviewer's parser (PyYAML, vendored with the skill), so a file the reviewer calls malformed stops the scan (exit 1, cursor not advanced) instead of being rewritten, and so does a rewrite that would change anything besides the owned fields (re-read before writing). The pre-push hook refuses to run with anything staged or with uncommitted edits to tracked `.md` files, so its metadata commit holds only metadata. Git has already chosen what to push when the hook runs, so after a metadata commit it stops the push: **push again** to include it. The cursor moves only after a scan that changed nothing, so a rejected or abandoned metadata commit is rescanned next time (`scripts/test-pre-push-hook.sh`). Only tracked regular `.md` files are scanned: symlinks are never followed, and dot-directories such as `.claude/` are skipped.
+It rewrites only the fields it owns (`version`, `author`, `contributors`, `source`, `division`); every other line of the frontmatter is written back exactly as it was, so its edits never change an agent's review hash. `scripts/test-add-metadata-review-hash.py` (run by the `Agent Review` workflow) checks that against every agent. It reads frontmatter with the vendored reviewer's parser (PyYAML, vendored with the skill), so a file the reviewer calls malformed stops the scan (exit 1, cursor not advanced) instead of being rewritten, and so does a rewrite that would change anything besides the owned fields (re-read before writing). Version and contributors come only from commits that change an agent's content (its review hash), so committing metadata or a review stamp credits nobody and bumps nothing, whatever the commit message. The pre-push hook refuses to run with uncommitted edits to tracked `.md` files, so every edit it leaves is the scan's, and it checks only a push of the checked-out commit (an annotated tag of it is fine). The cursor moves only after a scan that changed nothing, so abandoned metadata edits are rescanned next time (`scripts/test-pre-push-hook.sh`). Only tracked regular `.md` files are scanned: symlinks are never followed, and dot-directories such as `.claude/` are skipped. Whether an agent still reads as one is the agent-definition-reviewer's check (pre-commit hook and `Agent Review` workflow), not this script's.
 
 ## Adding a New Agent
 
@@ -122,7 +122,7 @@ It rewrites only the fields it owns (`version`, `author`, `contributors`, `sourc
 4. Set `source: bernierllc/agency-agents` for fork-originated agents
 5. Write the agent personality, mission, workflows, and deliverables
 6. Add the agent to the README roster table in the correct division section
-7. Commit and push — the pre-push hook will finalize metadata
+7. Commit and push. The pre-push hook writes the metadata and stops the push; commit its edits and push again
 
 ## Upstream Sync
 

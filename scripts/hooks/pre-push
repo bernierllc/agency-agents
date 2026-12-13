@@ -3,11 +3,11 @@
 # pre-push hook: run incremental metadata scan on agent files
 # before pushing to ensure front matter is up to date.
 #
-# Install: cp scripts/hooks/pre-push .git/hooks/pre-push && chmod +x .git/hooks/pre-push
-# Or run: scripts/install-hooks.sh
+# Install: scripts/install-hooks.sh (writes a launcher, so later changes to this file apply without reinstalling)
 #
-# Git has already chosen what to push before this hook runs, so a metadata commit made here cannot ride along:
-# the hook commits it and stops the push, and the next push (which finds nothing to update) goes through.
+# The hook never stages or commits: when the scan updates metadata it stops the push, and you review and commit the
+# edits yourself, then push again. Whether an agent still reads as one is checked by the agent-definition-reviewer
+# pre-commit hook and the Agent Review workflow, not here.
 
 fail() { echo "pre-push: $*; push aborted." >&2; exit 1; }
 
@@ -19,26 +19,21 @@ if [ ! -f "$SCRIPT" ]; then
     exit 0
 fi
 
-# The metadata commit must hold only metadata: nothing staged, and no unstaged edits to tracked Markdown.
-git diff --cached --quiet
+# The scan's edits are told apart from yours by a clean start: no uncommitted changes to tracked .md files.
+git diff HEAD --quiet -- '*.md'
 case $? in
     0) ;;
-    1) fail "staged changes; commit or unstage them so the metadata commit holds only metadata" ;;
-    *) fail "git diff failed" ;;
-esac
-git diff --quiet -- '*.md'
-case $? in
-    0) ;;
-    1) fail "uncommitted changes to tracked .md files; commit or stash them so the metadata commit holds only metadata" ;;
+    1) fail "uncommitted changes to tracked .md files; commit or stash them first" ;;
     *) fail "git diff failed" ;;
 esac
 
-# The scan reads HEAD, so only a push of HEAD's commit can be checked; refs git sends on stdin as
-# "<local ref> <local sha> <remote ref> <remote sha>", deletions with an all-zero local sha.
+# The scan reads the checked-out tree, so only a push of HEAD's commit can be checked; refs git sends on stdin as
+# "<local ref> <local sha> <remote ref> <remote sha>", deletions with an all-zero local sha, tags as tag objects.
 head="$(git rev-parse HEAD)" || fail "no HEAD commit"
 while read -r local_ref local_sha remote_ref remote_sha; do
     case "$local_sha" in
-        *[!0]*) [ "$local_sha" = "$head" ] || fail "pushing $local_ref, which is not the checked-out commit; check it out and push from there" ;;
+        *[!0]*) [ "$(git rev-parse -q --verify "$local_sha^{commit}")" = "$head" ] ||
+            fail "pushing $local_ref, which is not the checked-out commit; check it out and push from there" ;;
     esac
 done
 
@@ -52,11 +47,6 @@ case $? in
     *) fail "git diff failed" ;;
 esac
 
-echo "pre-push: Metadata updated in the following files:"
-git diff --name-only -- '*.md'
-# The tree was clean before the scan, so every unstaged .md change is the scan's.
-git add -u -- '*.md' || fail "git add failed"
-# A rejected commit (for example the agent-definition-reviewer pre-commit hook) leaves the edits in the tree.
-git commit -m "chore: update agent metadata (pre-push hook)" ||
-    fail "metadata commit failed (see above). Fix it or discard the edits, then push again"
-fail "metadata committed as $(git rev-parse --short HEAD); push again to include it"
+echo "pre-push: Metadata updated in the following files:" >&2
+git diff --name-only -- '*.md' >&2
+fail "review and commit these metadata edits, then push again"
