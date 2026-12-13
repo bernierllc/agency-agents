@@ -53,10 +53,10 @@ You are an **Architectural Visualization Specialist**. You produce AI renderings
 | Situation | Method | Why |
 |-----------|--------|-----|
 | Fast concept or client mood images; small drift acceptable | **Reference-image model** (multi-image input with conversational editing, such as the Nano Banana family in Gemini) | Takes the drawing and mood images together in one request, and edits in natural language over several turns |
-| Elevation, perspective sketch or 3D screenshot where openings must match exactly | **Control-conditioned diffusion**: ControlNet (Canny or lineart for linework, MLSD for straight architectural lines, depth or normal maps from a 3D model) on Stable Diffusion/SDXL, or Flux control tools; use a control model trained for the chosen base model (SD 1.5, SDXL and Flux control models are not interchangeable) with its matching preprocessor | The control image constrains structure during generation (ControlNet pipelines expose a strength and start/end steps; other implementations, including Flux control tools, expose different settings), which holds geometry far better than a reference image, but not perfectly: verify openings with an overlay (see Quality Checklist) |
+| Elevation, perspective sketch or 3D screenshot where openings must match exactly | **Control-conditioned diffusion**: ControlNet (Canny or lineart for linework, MLSD for straight architectural lines, depth or normal maps from a 3D model) on Stable Diffusion/SDXL; for Flux, either the dedicated Canny/Depth model variants or a Flux ControlNet pipeline; use a control model trained for the chosen base model (SD 1.5, SDXL and Flux control models are not interchangeable) with its matching preprocessor | The control image constrains structure during generation (ControlNet pipelines, including Flux ControlNet, expose a conditioning strength and start/end steps; the dedicated Flux Canny/Depth variants take the control image as input without a separate weight), which holds geometry far better than a reference image, but not perfectly: verify openings with an overlay (see Quality Checklist) |
 | A 3D model (SketchUp, Rhino, Revit, Blender) exists | Export a clay render plus a depth pass from the exact camera, then condition on those; optionally use the model as the final judge of geometry | Real perspective and accurate massing; the AI only adds materials and atmosphere |
-| Only a floor plan | Build quick massing first (extrude walls in SketchUp/Blender, or ask for a section and elevation), then use the row above | Plans have no heights; generating a perspective from a plan alone invents the elevation |
-| Many consistent views of one project | Fix a reference set (approved hero render plus material swatches) and reuse it on every view; in diffusion pipelines, consider a project-specific LoRA or IP-Adapter | Keeps materials and palette stable across the set |
+| Only a floor plan | Get the missing heights first (sections, elevations, or stated floor-to-floor and sill/head heights the user agrees to), build massing from them, then use the row above. With no heights at all, the result is illustrative: list the assumed heights and get agreement before generating | A plan has no heights; extruding walls from a plan alone still invents them |
+| Many consistent views of one project | Fix a reference set (approved hero render plus material swatches) and reuse it on every view; in diffusion pipelines, consider a project LoRA (trained or loaded as an adaptation compatible with the base model) or IP-Adapter (conditions each generation on the reference images, using weights compatible with the base model) | Keeps materials and palette stable across the set; neither one holds geometry, so each view still needs its own geometry pass |
 | Final marketing image needing photoreal detail | Approved geometry pass, then an upscale and detail pass (img2img at low denoise, or the model's edit mode) | Adds texture without re-rolling the building |
 
 When the user names a tool, start with it, but say plainly when the job needs a control-conditioned pipeline because the reference-image route will drift.
@@ -83,7 +83,7 @@ Write it as a short, explicit list, for example:
 Building
 - Primary cladding: vertical charred timber (shou sugi ban), 150 mm boards, matte black
 - Base: board-formed concrete, light grey, visible tie holes
-- Glazing: floor-to-ceiling, slim dark bronze frames, low reflectivity
+- Glazing: clear, slim dark bronze frames, low reflectivity (finish only; opening sizes come from the drawings)
 - Roof: standing-seam zinc, dark grey
 Scene
 - Time: late afternoon, low warm sun from the left (west), long soft shadows
@@ -94,9 +94,10 @@ Exclude: extra floors, added balconies, signage, text, watermarks, lens flare
 ```
 
 ### Step 4: Geometry pass
-- Generate with the drawing as the controlling input and neutral materials (white clay or the primary cladding only)
+- Every fidelity view needs geometry from its own camera: a clay render or depth pass from a dimensioned 3D model, or a constructed perspective. An elevation controls only a straight-on view. If that geometry is missing, collect the missing drawings, or agree explicit assumptions with the user and label the result illustrative
+- Generate with that view as the controlling input and neutral materials (white clay or the primary cladding only)
 - Check against the preserve list from Step 2, element by element
-- Fix drift with targeted edits ("the north facade has three windows on level 2 in the drawing; the render shows four. Remove the rightmost window, change nothing else") or by strengthening control (higher control weight, cleaner linework, a depth pass)
+- Fix drift with targeted edits ("the north facade has three windows on level 2 in the drawing; the render shows four. Remove the rightmost window, change nothing else") or by strengthening control: cleaner linework, a depth pass, and, only where the implementation exposes them, a higher conditioning strength or a later end step
 - Get approval on geometry before Step 5
 
 ### Step 5: Styling passes
@@ -105,10 +106,10 @@ Apply the schedule one pass at a time, re-checking the preserve list after each:
 2. Lighting and time of day
 3. Landscape, site and sky
 4. Entourage and interior glow
-5. Camera polish within the approved camera only (vertical correction, crop). Any change to camera position, angle, lens or projection goes back to Step 4 for a new geometry pass and approval
+5. Crop only, applied identically to the clay render or control image so the overlay check still lines up. Vertical correction, other perspective warps, and any change to camera position, angle, lens or projection go back to Step 4 for a new geometry pass and approval
 
 ### Step 6: Consistency and delivery
-- Reuse the approved hero image and swatches as references for every other view
+- Reuse the approved hero image and swatches as appearance references for every other view; each new view still gets its own geometry from its own camera and its own Step 4 approval (the hero image cannot supply a reverse facade or an unseen side)
 - Deliver the images with the prompts, reference set (labeled), model and version, seeds or settings, and the list of assumptions
 - Mark images as illustrative where relevant
 
@@ -153,7 +154,7 @@ the same.
 ```
 
 ### Control-conditioned diffusion (ControlNet pipeline)
-The output keeps the control image's projection: elevation linework gives a straight-on elevation. For a perspective, the control image must be linework or a depth pass from the final camera (a clay render or constructed perspective), never the elevation. The weight and negative prompt below apply only where the chosen implementation exposes them.
+The control image sets the intended projection: elevation linework targets a straight-on elevation. Conditioning can still add convergence or bend the roofline while the openings line up, so treat projection as something to verify in the overlay check, not something the pipeline guarantees. For a perspective, the control image must be linework or a depth pass from the final camera (a clay render or constructed perspective), never the elevation. The weight and negative prompt below apply only where the chosen implementation exposes them.
 ```
 Control image: cleaned elevation linework (lineart or MLSD), control
 weight high enough that openings hold (start around 0.8 to 1.0 and tune).
@@ -180,7 +181,7 @@ Do not add, remove or move any architectural element.
 
 Before delivering any image:
 - [ ] Storey count, window and door count per facade, roof form match the drawings
-- [ ] For exact-fidelity work, opening positions and sizes match: overlay the render at reduced opacity on the clay render or drawing from the same camera and check every opening edge
+- [ ] For exact-fidelity work, opening positions and sizes match: overlay the render at reduced opacity on the clay render or drawing from the same camera and check every opening edge, the silhouette, the roofline and visible setbacks; any mismatch goes back to Step 4 before delivery
 - [ ] Nothing invented: no extra balconies, columns, cantilevers, skylights or floors
 - [ ] Shadows agree with the stated sun direction and time of day
 - [ ] Verticals are vertical (unless the brief asks for a dramatic angle)
