@@ -15,7 +15,6 @@ import argparse
 import datetime
 import fnmatch
 import hashlib
-import importlib.util
 import json
 import os
 import re
@@ -24,22 +23,32 @@ import sys
 from pathlib import Path
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
-# frontmatter.py is a copy of claude-skills' scripts/frontmatter.py (YAML scalar, quoting and block-scalar rules):
-# an installed skill cannot import the repo-level file. Loaded by path because `python3 -I` drops the script dir.
-_spec = importlib.util.spec_from_file_location("agent_review_frontmatter", Path(__file__).resolve().parent / "frontmatter.py")
-fm = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(fm)
 CACHE = SKILL_DIR / "guidance" / "cache.md"
 STALE_DAYS = 30
 STAMP_PREFIX = "agent-guidance/"
 STAMP_KEYS = ("reviewed_against", "reviewed_hash")
-# Fields that tools rewrite (agency-agents add-metadata.py) or that carry no
-# instructions. Editing only these is not a content change, so it never asks for a re-review.
-# Not keys a file can write: lines before the first key; repeated keys; column-zero lines that are not keys.
-PREAMBLE, DUPLICATES, STRAY = "\0preamble", "\0duplicates", "\0stray"
+# Fields that tools rewrite (agency-agents add-metadata.py) or that carry no instructions. Editing only these is
+# not a content change, so it never asks for a re-review. Their lines are left out of the hash, so each must be a
+# simple value (SIMPLE_VALUE, a plain one may fold onto indented lines) followed only by blank lines, comments and
+# (contributors) list items:
+# nothing that YAML could make another field depend on (an anchor, alias, tag or multi-line value).
+PREAMBLE, DUPLICATES = "\0preamble", "\0duplicates"  # lines before the first key; repeated keys
 BOOKKEEPING = {"version", "author", "contributors", "source", "division", "color", "emoji", "vibe", *STAMP_KEYS}
 # A top-level key: plain, 'single-quoted' or "double-quoted", then `:` and a space or end of line.
 KEY_RE = re.compile(r"""^(?:"((?:[^"\\]|\\.)*)"|'((?:[^']|'')*)'|([A-Za-z0-9_][\w-]*))[ \t]*:(?:[ \t]+(.*))?$""")
+_SIMPLE = r"""(?:"[^"\\]*"|'[^']*'|[^\s&*!|>\[\]{}'"%@`#,?:-](?:[^#]|(?<=\S)#)*?)"""
+SIMPLE_VALUE = re.compile(rf"^(?:{_SIMPLE})?[ \t]*(?:#.*)?$")
+LIST_ITEM = re.compile(rf"^[ \t]*-[ \t]+{_SIMPLE}[ \t]*(?:#.*)?$")
+COMMENT_OR_BLANK = re.compile(r"^[ \t]*(?:#.*)?$")
+# `name` or `description` written any way other than a top-level `key:` line (an explicit `? name`, an indented
+# mapping): such a file may be an agent this reader cannot read, so it is malformed rather than skipped.
+ANY_AGENT_KEY = re.compile(r"""^[ \t]*(?:\?[ \t]*)?["']?(?:name|description)["']?[ \t]*(?::|#|$)""")
+
+
+class FrontmatterError(Exception):
+    """An agent definition whose frontmatter this reader will not guess at."""
+
+
 VERSION_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:\.(\d+))?$")  # cache version: YYYY-MM-DD, or YYYY-MM-DD.N for a same-day change
 NEEDS_REVIEW_AT_COMMIT = {"unreviewed", "changed"}
 IGNORE_FILE = ".agent-review-ignore"  # at the repo root: one glob per line, matched against repo-relative paths
@@ -56,10 +65,10 @@ def today():
 
 
 def split_frontmatter(text):
-    """Return (frontmatter lines, body) or None when the file has no frontmatter.
+    """Return (frontmatter lines, body) exactly as written (line endings kept), or None without frontmatter.
 
-    Delimiters are `---` at column zero (an indented `---` inside a block scalar is content); a BOM and CRLF are allowed."""
-    lines = [line.removesuffix("\r") for line in text.removeprefix("\ufeff").split("\n")]
+    Delimiters are `---` at column zero (an indented `---` inside a block scalar is content); a BOM is allowed."""
+    lines = text.removeprefix("\ufeff").split("\n")
     if lines[0].rstrip() != "---":
         return None
     for i in range(1, len(lines)):
@@ -70,113 +79,92 @@ def split_frontmatter(text):
 
 def key_of(m):
     if m.group(1) is not None:
-        return fm._ESCAPE.sub(fm._unescape, m.group(1))
+        return m.group(1)  # only compared with plain key names, which need no escapes
     if m.group(2) is not None:
         return m.group(2).replace("''", "'")
     return m.group(3)
 
 
 def parse_fields(fm_lines):
-    """Top-level keys, each with every line up to the next column-zero key, exactly as written: the text after
-    `key: `, then the following lines. No guessing where a value ends, so no line can fall outside its field."""
-    fields, key, duplicates, stray = {PREAMBLE: [""]}, PREAMBLE, [], []
+    """Top-level keys, each with its `key:` line and every line up to the next column-zero key, exactly as written
+    (line endings kept). No guessing where a value ends, so no line can fall outside its field."""
+    fields, key, duplicates = {PREAMBLE: []}, PREAMBLE, []
     for line in fm_lines:
-        m = KEY_RE.match(line)
+        m = KEY_RE.match(line.removesuffix("\r"))
         if m:
             key = key_of(m)
             if key in fields:
                 duplicates.append(key)
-            fields[key] = [m.group(4) or ""]
-            continue
-        if line.strip() and line[:1] not in " \t#" and not (line == "-" or line.startswith("- ")):
-            stray.append(line)  # e.g. an explicit `? key` / `: value` pair, which this reader does not model
+            fields[key] = []
         fields[key].append(line)
     if duplicates:  # YAML rejects these; read_agent raises them only if the file is an agent
         fields[DUPLICATES] = duplicates
-    if stray:
-        fields[STRAY] = stray
     return fields
 
 
-def scalar(fields, key, source=None):
-    """The YAML string value of `name` or `description`, whitespace collapsed ("" when absent). Strict: it must be
-    one line (plain, 'single' or "double" quoted), a plain value folded onto indented lines, or a block scalar (`>` or `|`). Raises fm.FrontmatterError for a
-    multi-line flow value, an unterminated quote, an escape YAML rejects, or a list, mapping, anchor, alias or tag."""
+def value_of(fields, key):
+    """The one-line value of a key: the text after `key:`, its comment dropped and simple quotes removed ("" when
+    absent). Only for simple values (bookkeeping fields, the cache header)."""
     if key not in fields:
         return ""
-    value, *body = fields[key]
-    value = value.strip()
-    while body and (not body[-1].strip() or body[-1].startswith("#")):
-        body.pop()  # trailing blank lines and column-zero comments are not part of the value
-    where = f"{source + ': ' if source else ''}frontmatter key {key!r}"
-    if fm._BLOCK.match(value):
-        if any(line.startswith("#") for line in body):
-            raise fm.FrontmatterError(f"{where}: a column-zero comment inside a block scalar")
-    elif not value or (any(line.strip() and not line.lstrip().startswith("#") for line in body)
-                       and (value[:1] in "\"'" or any(line.lstrip().startswith("#") for line in body))):
-        # a plain value may fold onto indented lines; a quoted one may not, and a `#` line inside a folded plain
-        # value is ambiguous. After a complete one-line value a `#` line is a comment.
-        raise fm.FrontmatterError(f"{where}: write it on one line (quoted if needed), as indented plain lines, "
-                                  "or as a > block scalar")
-    elif value[:1] in "[{&*!%@`":
-        raise fm.FrontmatterError(f"{where}: expected a string, found a flow collection, anchor, alias or tag")
-    elif value[:1] in "\"'" and not (fm._SINGLE.match(value) or fm._DOUBLE.match(value)):
-        raise fm.FrontmatterError(f"{where}: unterminated or malformed quoted value")
-    try:
-        parsed = fm.parse_frontmatter_text("---\nv: " + value + "\n" + "\n".join(body) + "\n---\n").get("v", "")
-    except fm.FrontmatterError as exc:
-        raise fm.FrontmatterError(f"{where}: {str(exc).split(': ', 1)[-1]}") from None
-    return " ".join(parsed.split())
+    value = KEY_RE.match(fields[key][0].removesuffix("\r")).group(4) or ""
+    value = re.sub(r"(?:^|[ \t])#.*$", "", value).strip()
+    return value[1:-1] if len(value) > 1 and value[0] == value[-1] and value[0] in "\"'" else value
 
 
-def scalar_or_empty(fields, key):
-    try:
-        return scalar(fields, key)
-    except fm.FrontmatterError:
-        return ""
-
-
-EXPLICIT_AGENT_KEY = re.compile(r"""^\?\s*["']?(name|description)["']?\s*$""")
+def check_bookkeeping(fields, where):
+    for key in BOOKKEEPING & fields.keys():
+        first, *rest = (line.removesuffix("\r") for line in fields[key])
+        value = KEY_RE.match(first).group(4) or ""
+        items = key == "contributors" and not value.strip()
+        # a plain value may fold onto indented lines; inside a plain scalar `&`, `*` and `!` are text
+        folds = key not in STAMP_KEYS and value.strip()[:1] not in ("", '"', "'")  # stamp owns one line
+        if not SIMPLE_VALUE.match(value) or any(
+                not (COMMENT_OR_BLANK.match(line) or (items and LIST_ITEM.match(line)) or (folds and line[:1] in " \t"))
+                for line in rest):
+            raise FrontmatterError(f"{where}frontmatter key {key!r} must be a one-line value"
+                                   f"{' or a list of one-line items' if key == 'contributors' else ''}, without an anchor, alias or tag")
 
 
 def read_agent(text, source=None):
-    """Return (fields, body) when text is an agent definition (frontmatter with `name` and `description` keys),
-    else None. Raises fm.FrontmatterError when it is one but its frontmatter is outside what this reader models."""
+    """Return (fields, body) when text is an agent definition (frontmatter with top-level `name` and `description`
+    keys), else None. Raises FrontmatterError when it is, or may be, one but this reader will not guess at it."""
     parts = split_frontmatter(text)
     if parts is None:
         return None
     fields = parse_fields(parts[0])
     where = f"{source}: " if source else ""
     if "name" not in fields or "description" not in fields:
-        if any(EXPLICIT_AGENT_KEY.match(line) for line in fields.get(STRAY, [])):
-            raise fm.FrontmatterError(f"{where}`name` and `description` must be plain `key: value` lines, not explicit `?` keys")
+        if any(ANY_AGENT_KEY.match(line) for line in parts[0]):
+            raise FrontmatterError(f"{where}`name` and `description` must be top-level `key: value` lines (or, if this "
+                                   f"is not an agent definition, list it in {IGNORE_FILE})")
         return None
     if DUPLICATES in fields:
-        raise fm.FrontmatterError(f"{where}repeated frontmatter key(s): {', '.join(fields[DUPLICATES])}")
-    if STRAY in fields:
-        raise fm.FrontmatterError(f"{where}frontmatter line {fields[STRAY][0]!r} is not a `key: value` line, comment or "
-                                  "list item (explicit `?` keys and unindented continuations are not supported)")
-    if not scalar(fields, "name", source) or not scalar(fields, "description", source):
-        raise fm.FrontmatterError(f"{where}`name` and `description` must not be empty")
+        raise FrontmatterError(f"{where}repeated frontmatter key(s): {', '.join(fields[DUPLICATES])}")
+    check_bookkeeping(fields, where)
+    for key in ("name", "description"):
+        first, *rest = (line.removesuffix("\r") for line in fields[key])
+        value = (KEY_RE.match(first).group(4) or "").strip()
+        if value in ("", '""', "''") and all(COMMENT_OR_BLANK.match(line) for line in rest):
+            raise FrontmatterError(f"{where}`{key}` must not be empty")
     return fields, parts[1]
 
 
 def read_agent_or_none(text):
     try:
         return read_agent(text) if text is not None else None
-    except fm.FrontmatterError:
+    except FrontmatterError:
         return None
 
 
-SCALAR_FIELDS = ("name", "description")  # compared by YAML value: add-metadata.py re-quotes and re-folds these
-
-
 def content_hash(fields, body):
-    """Every non-bookkeeping field exactly as written (`name` and `description` by YAML value), and the body exactly
-    as written apart from blank lines before it, which agency-agents add-metadata.py rewrites."""
-    content = {k: scalar(fields, k) if k in SCALAR_FIELDS else "\n".join(v)
-               for k, v in fields.items() if k not in BOOKKEEPING and k not in (DUPLICATES, STRAY)}
-    digest = hashlib.sha256(json.dumps([sorted(content.items()), body.lstrip("\n")], ensure_ascii=False).encode()).hexdigest()
+    """Every frontmatter line outside the bookkeeping fields and the body, exactly as written (keys, spacing,
+    comments, line endings), apart from the blank lines before the body, which agency-agents add-metadata.py rewrites."""
+    lines = [line for key, field in fields.items() if key not in BOOKKEEPING and key != DUPLICATES for line in field]
+    body_lines = body.split("\n")
+    while body_lines and not body_lines[0].strip():
+        body_lines.pop(0)
+    digest = hashlib.sha256(json.dumps([lines, body_lines], ensure_ascii=False).encode()).hexdigest()
     return "sha256:" + digest[:16]
 
 
@@ -200,9 +188,9 @@ def load_cache():
         die(f"no guidance cache at {CACHE}")
     parts = split_frontmatter(CACHE.read_text(encoding="utf-8"))
     fields = parse_fields(parts[0]) if parts else {}
-    version = parse_version(scalar_or_empty(fields, "version"))
+    version = parse_version(value_of(fields, "version"))
     try:
-        checked = datetime.date.fromisoformat(scalar_or_empty(fields, "checked"))
+        checked = datetime.date.fromisoformat(value_of(fields, "checked"))
     except ValueError:
         checked = None
     if version is None or checked is None:
@@ -216,7 +204,7 @@ def stamp_value(cache):
 
 
 def status_of(fields, body, cache):
-    against, recorded = scalar_or_empty(fields, "reviewed_against"), scalar_or_empty(fields, "reviewed_hash")
+    against, recorded = value_of(fields, "reviewed_against"), value_of(fields, "reviewed_hash")
     if not against.startswith(STAMP_PREFIX) or not recorded:
         return "unreviewed"
     if recorded != content_hash(fields, body):
@@ -349,7 +337,7 @@ def cmd_check(args):
         content, problem, broken = decode(text), None, False
         try:
             agent = read_agent(content, path) if content is not None else None
-        except fm.FrontmatterError as exc:  # it has `name` and `description` keys, so it is meant to be an agent
+        except FrontmatterError as exc:  # it has `name` and `description` keys, so it is meant to be an agent
             agent, problem, broken = None, str(exc), True
         if not agent:
             if prior_agents and not broken:  # was an agent before this change: must not slip through as "not one"
@@ -386,28 +374,19 @@ def cmd_check(args):
 
 
 def set_stamp(raw, value, digest):
-    """Replace each stamp line where it is (or add it just before the closing ---), keeping the BOM, line endings
-    and every other line in place, so no line moves to a different field. Comments on a stamp line are not kept:
-    `stamp` owns those lines."""
+    """Replace each stamp key line where it is (or add it just before the closing ---), keeping the BOM, line endings
+    and every other line, including comments after a stamp line. read_agent has already required each stamp value
+    to be one line, so nothing else belongs to it. A comment on the stamp line itself is not kept: `stamp` owns it."""
     bom = "\ufeff" if raw.startswith("\ufeff") else ""
     lines = raw[len(bom):].split("\n")
     cr = "\r" if lines[0].endswith("\r") else ""
-    end = next(i for i in range(1, len(lines)) if lines[i].removesuffix("\r").rstrip() == "---")
+    end = next(i for i in range(1, len(lines)) if lines[i].rstrip() == "---")
     new = {"reviewed_against": f"reviewed_against: {value}{cr}", "reviewed_hash": f"reviewed_hash: {digest}{cr}"}
-    keep, skipping = [], False
+    keep = []
     for line in lines[1:end]:
-        bare = line.removesuffix("\r")
-        m = KEY_RE.match(bare)
-        if m:
-            skipping = key_of(m) in STAMP_KEYS
-            if skipping and key_of(m) in new:
-                keep.append(new.pop(key_of(m)))  # in place: no other line changes field
-                continue
-        elif skipping and (not bare.strip() or bare[:1] not in " \t" or bare.strip().startswith("#")):
-            skipping = False  # blank lines and comments after a stamp line are not part of its value
-        if not skipping:
-            keep.append(line)
-    keep += new.values()  # a stamp line the file did not have goes just before the closing ---
+        m = KEY_RE.match(line.removesuffix("\r"))
+        keep.append(new.pop(key_of(m)) if m and key_of(m) in new else line)
+    keep += new.values()
     return bom + "\n".join([lines[0], *keep, *lines[end:]])
 
 
@@ -423,7 +402,7 @@ def cmd_stamp(args):
         raw = p.read_bytes().decode("utf-8")  # bytes, so CRLF is not translated on the way in or out
         try:
             agent = read_agent(raw, str(p))
-        except fm.FrontmatterError as exc:
+        except FrontmatterError as exc:
             die(str(exc))
         if agent is None:
             die(f"{p} is not an agent definition (needs frontmatter with name and description)")
@@ -431,7 +410,7 @@ def cmd_stamp(args):
         stamped = set_stamp(raw, value, digest)
         after = read_agent_or_none(stamped)
         # never write a file the next check would read differently
-        if not after or content_hash(*after) != digest or scalar_or_empty(after[0], "reviewed_against") != value or scalar_or_empty(after[0], "reviewed_hash") != digest:
+        if not after or content_hash(*after) != digest or value_of(after[0], "reviewed_against") != value or value_of(after[0], "reviewed_hash") != digest:
             die(f"{p}: stamping would change how the file parses; not written")
         p.write_bytes(stamped.encode("utf-8"))
         print(f"stamped    {p} ({value}, {digest})")

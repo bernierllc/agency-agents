@@ -29,7 +29,7 @@ review = load("agent_review", ROOT / ".claude" / "skills" / "agent-definition-re
 def review_hash(text, rel):
     try:
         agent = review.read_agent(text, rel)
-    except review.fm.FrontmatterError as exc:
+    except review.FrontmatterError as exc:
         return f"malformed: {exc}"  # a rewrite that breaks the frontmatter never matches a good hash
     return None if agent is None else review.content_hash(*agent)
 
