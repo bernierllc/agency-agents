@@ -1,0 +1,27 @@
+name: Agent Review
+
+# Backstop for the agent-definition-reviewer pre-commit hook (bypassed by --no-verify,
+# absent in clones that never installed it): every agent definition whose content
+# changed on this PR must carry a review stamp matching its content. A stamp against
+# older guidance (`outdated`) is advisory here; bulk checks list those for re-review.
+# Runs on every PR: .gitattributes, hooks and scripts all change what these checks see.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  agent-review:
+    name: Agent definitions are reviewed
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check changed agent definitions
+        env:
+          BASE_REF: ${{ github.base_ref }}  # through env, so a branch name is never shell-expanded
+        run: python3 -I .claude/skills/agent-definition-reviewer/scripts/agent_review.py check --since "origin/$BASE_REF"
+      - name: add-metadata.py keeps every agent's review hash
+        run: python3 -I scripts/test-add-metadata-review-hash.py

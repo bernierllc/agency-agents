@@ -37,7 +37,9 @@ AGENT_DIRS=(
 )
 
 REQUIRED_FRONTMATTER=("name" "description" "color")
-RECOMMENDED_SECTIONS=("Identity" "Core Mission" "Critical Rules")
+# No "Critical Rules": current models overtrigger on CRITICAL/MUST framing
+# (.claude/skills/agent-definition-reviewer/guidance/cache.md, rule 10).
+RECOMMENDED_SECTIONS=("Identity" "Core Mission")
 
 # The color names convert.sh's resolve_opencode_color() knows, read out of the
 # converter rather than copied, so this can never drift from the map that does

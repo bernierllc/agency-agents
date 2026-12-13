@@ -329,9 +329,10 @@ A word on why these checks exist. People are building genuinely remarkable thing
 1. **Fork** the repository
 2. **Create a branch**: `git checkout -b add-agent-name`
 3. **Make your changes**: Add your agent file(s)
-4. **Commit**: `git commit -m "Add [Agent Name] specialist"`
-5. **Push**: `git push origin add-agent-name`
-6. **Open a Pull Request** with:
+4. **Review and stamp**: Review and stamp it: follow the agent-definition-reviewer skill (`.claude/skills/agent-definition-reviewer/SKILL.md`), then run `python3 .claude/skills/agent-definition-reviewer/scripts/agent_review.py stamp <file>`. The pre-commit hook and CI block an `unreviewed` agent.
+5. **Commit**: `git commit -m "Add [Agent Name] specialist"`
+6. **Push**: `git push origin add-agent-name`
+7. **Open a Pull Request** with:
    - Clear title: "Add [Agent Name] - [Category]"
    - Description of what the agent does
    - Why this agent is needed (use case)
