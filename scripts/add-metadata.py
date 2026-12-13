@@ -27,7 +27,6 @@ SKIP_DIRS = {'examples', 'strategy', 'integrations', '.github', 'scripts'}
 SKIP_FILES = {'README.md', 'CLAUDE.md', 'SECURITY.md', 'CONTRIBUTING.md', 'CONTRIBUTING_zh-CN.md', 'LICENSE', 'EXECUTIVE-BRIEF.md', 'QUICKSTART.md'}
 
 # GitHub username mapping (git name -> GitHub handle where known)
-EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
 
 GITHUB_HANDLES = {
     'Michael Sitarzewski': 'msitarzewski',
@@ -167,58 +166,46 @@ def get_original_author(filepath):
     rel = os.path.relpath(filepath, REPO_ROOT)
     result = subprocess.run(
         ['git', 'log', '--diff-filter=A', '--format=%an', '--', rel],
-        capture_output=True, text=True, cwd=REPO_ROOT, check=True
+        capture_output=True, text=True, cwd=REPO_ROOT
     )
     authors = result.stdout.strip().split('\n')
     return authors[-1] if authors and authors[-1] else 'Unknown'
 
 
-def content_at(sha, rel):
-    """What the file means at a commit: its review hash when it is an agent, else its bytes (None when absent)."""
-    shown = subprocess.run(['git', 'show', f'{sha}:{rel}'], capture_output=True, cwd=REPO_ROOT)
-    if shown.returncode != 0:
-        return None
-    agent = review.read_agent_or_none(shown.stdout.decode('utf-8', 'replace'))
-    return review.content_hash(agent) if agent else shown.stdout
-
-
-def content_commits(filepath, since_sha=None):
-    """(sha, author) of the commits that changed the file's content, oldest first. Commits that only touch bookkeeping
-    fields (this script's metadata, a review stamp) are not edits, whatever their message: counting them would credit
-    whoever committed the metadata and bump the version on every run."""
-    rel = os.path.relpath(filepath, REPO_ROOT).replace(os.sep, '/')
-    log = subprocess.run(
-        ['git', 'log', '--reverse', '--format=%H%x09%an', *([f'{since_sha}..HEAD'] if since_sha else []), '--', rel],
-        capture_output=True, text=True, cwd=REPO_ROOT, check=True
-    ).stdout
-    last = content_at(since_sha, rel) if since_sha else None
-    commits = []
-    for line in log.splitlines():
-        sha, author = line.split('\t', 1)
-        now = content_at(sha, rel)
-        if now != last:
-            commits.append((sha, author))
-        last = now
-    return commits
-
-
-def unique_authors(commits):
-    seen = []
-    for _, name in commits:
+def get_all_contributors(filepath):
+    """Get all unique contributors to a file."""
+    rel = os.path.relpath(filepath, REPO_ROOT)
+    result = subprocess.run(
+        ['git', 'log', '--format=%an', '--', rel],
+        capture_output=True, text=True, cwd=REPO_ROOT
+    )
+    names = result.stdout.strip().split('\n')
+    seen = set()
+    unique = []
+    for name in names:
         name = name.strip()
         if name and name not in seen:
-            seen.append(name)
-    return seen
-
-
-def get_all_contributors(filepath):
-    """Get all unique contributors to a file's content, newest first."""
-    return unique_authors(reversed(content_commits(filepath)))
+            seen.add(name)
+            unique.append(name)
+    return unique
 
 
 def get_contributors_since(filepath, since_sha):
-    """Get contributors to a file's content since a given commit."""
-    return unique_authors(reversed(content_commits(filepath, since_sha)))
+    """Get contributors to a file since a given commit."""
+    rel = os.path.relpath(filepath, REPO_ROOT)
+    result = subprocess.run(
+        ['git', 'log', f'{since_sha}..HEAD', '--format=%an', '--', rel],
+        capture_output=True, text=True, cwd=REPO_ROOT
+    )
+    names = result.stdout.strip().split('\n')
+    seen = set()
+    unique = []
+    for name in names:
+        name = name.strip()
+        if name and name not in seen:
+            seen.add(name)
+            unique.append(name)
+    return unique
 
 
 def derive_version_from_history(filepath):
@@ -237,20 +224,23 @@ def derive_version_from_history(filepath):
     """
     rel = os.path.relpath(filepath, REPO_ROOT)
 
-    shas = [sha for sha, _ in content_commits(filepath)]  # oldest first; metadata-only commits are not edits
+    # Get commit SHAs oldest-first (reverse) that touched this file
+    result = subprocess.run(
+        ['git', 'log', '--format=%H', '--reverse', '--', rel],
+        capture_output=True, text=True, cwd=REPO_ROOT
+    )
+    shas = [s.strip() for s in result.stdout.strip().split('\n') if s.strip()]
 
     if len(shas) <= 1:
         return '1.0.0'
 
     major, minor, patch = 1, 0, 0
 
-    for sha in shas[1:]:
-        parent = subprocess.run(['git', 'rev-parse', '--verify', '-q', f'{sha}^'], capture_output=True, text=True,
-                                cwd=REPO_ROOT).stdout.strip() or EMPTY_TREE  # a root commit diffs against nothing
+    for i, sha in enumerate(shas[1:], 1):
         # Get the diff stat for this commit on this file
         stat_result = subprocess.run(
-            ['git', 'diff', '--numstat', parent, sha, '--', rel],
-            capture_output=True, text=True, cwd=REPO_ROOT, check=True
+            ['git', 'diff', '--numstat', f'{shas[i-1]}..{sha}', '--', rel],
+            capture_output=True, text=True, cwd=REPO_ROOT
         )
         stat_line = stat_result.stdout.strip()
         added, deleted = 0, 0
@@ -268,14 +258,14 @@ def derive_version_from_history(filepath):
         # Get the commit subject for conventional commit hints
         msg_result = subprocess.run(
             ['git', 'log', '-1', '--format=%s', sha],
-            capture_output=True, text=True, cwd=REPO_ROOT, check=True
+            capture_output=True, text=True, cwd=REPO_ROOT
         )
         subject = msg_result.stdout.strip().lower()
 
         # Get the file size at the previous commit for percentage calculation
         size_result = subprocess.run(
-            ['git', 'show', f'{parent}:{rel}'],
-            capture_output=True, text=True, cwd=REPO_ROOT  # absent when that commit deleted the file: counts as 1 line
+            ['git', 'show', f'{shas[i-1]}:{rel}'],
+            capture_output=True, text=True, cwd=REPO_ROOT
         )
         prev_lines = len(size_result.stdout.split('\n')) if size_result.stdout else 1
 
@@ -460,10 +450,6 @@ def process_file(filepath, incremental_since=None):
 # Main
 # ---------------------------------------------------------------------------
 
-def cursor_is_commit(sha):
-    return subprocess.run(['git', 'cat-file', '-e', f'{sha}^{{commit}}'], capture_output=True, cwd=REPO_ROOT).returncode == 0
-
-
 def process_all(files, mode_of):
     """Process each file; return (updated count, errors). One bad file does not stop the others."""
     count, errors = 0, []
@@ -483,14 +469,11 @@ def main():
 
     head_sha = get_head_sha()
     cursor_sha = read_cursor()
-    if cursor_sha and not full_mode and not cursor_is_commit(cursor_sha):
-        print(f"Cursor {cursor_sha[:12]} is not a commit in this repo — running full scan...")
-        cursor_sha = None
 
     if full_mode or not cursor_sha:
         if full_mode:
             print("Running full metadata scan (--full flag)...")
-        elif not os.path.exists(CURSOR_FILE):
+        else:
             print("No .metadata-scan-cursor found — running full scan...")
         files = get_all_agent_files()
         count, errors = process_all(files, lambda _: None)
@@ -506,13 +489,8 @@ def main():
         print("\nadd-metadata: frontmatter this script will not rewrite (cursor not advanced):\n  " + "\n  ".join(errors),
               file=sys.stderr)
         sys.exit(1)
-    print(f"\nDone! Updated {count}/{len(files)} agent files.")
-    if count:
-        # The edits are not committed yet; the next run (after they are) rescans the same range, finds nothing to
-        # change and only then moves the cursor, so metadata edits nobody committed are never skipped.
-        print("Cursor not moved: commit these edits, then run again.")
-        return
     write_cursor(head_sha)
+    print(f"\nDone! Updated {count}/{len(files)} agent files.")
     print(f"Cursor saved: {head_sha[:12]}")
 
 
