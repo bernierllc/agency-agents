@@ -103,13 +103,13 @@ def get_head_sha():
 def git_paths(*args):
     """Paths from a git command run with -z: split on NUL only, so spaces and non-ASCII names come through as is."""
     out = subprocess.run(['git', *args], capture_output=True, cwd=REPO_ROOT, check=True).stdout
-    return [p.decode('utf-8') for p in out.split(b'\0') if p]
+    return [p.decode('utf-8', 'surrogateescape') for p in out.split(b'\0') if p]
 
 
 def tracked_regular_md():
     """Tracked .md files that are regular files: a symlink is never opened, so a scan cannot rewrite its target."""
     out = subprocess.run(['git', 'ls-files', '-s', '-z', '--', '*.md'], capture_output=True, cwd=REPO_ROOT, check=True).stdout
-    entries = (e.decode('utf-8').split('\t', 1) for e in out.split(b'\0') if e)
+    entries = (e.decode('utf-8', 'surrogateescape').split('\t', 1) for e in out.split(b'\0') if e)
     return {path for info, path in entries if info.split()[0] in ('100644', '100755')}
 
 
@@ -118,12 +118,8 @@ def agent_files(paths):
     full = (os.path.join(REPO_ROOT, p) for p in paths if p in regular)
     # isfile: tracked but deleted in the working tree is skipped; a link in any component (a file replaced by one, or
     # a directory link) would send the write outside the tracked file
-    return sorted(f for f in full if is_agent_file(f) and os.path.isfile(f) and not through_link(f))
-
-
-def through_link(filepath):
-    parts = os.path.relpath(filepath, REPO_ROOT).split(os.sep)
-    return any(os.path.islink(os.path.join(REPO_ROOT, *parts[:i])) for i in range(1, len(parts) + 1))
+    return sorted(f for f in full if is_agent_file(f) and os.path.isfile(f)
+                  and not review.linked(os.path.relpath(f, REPO_ROOT), review.Path(REPO_ROOT)))
 
 
 def get_changed_agent_files(since_sha):
@@ -373,9 +369,10 @@ def owned_nodes(agent):
     nodes = {k.value: (k, v) for k, v in top.value if k.value in OWNED_FIELDS}
     if top.flow_style:
         raise review.FrontmatterError("the frontmatter is a flow mapping (`{...}`); write each field as `key: value` on its own line")
-    for key, (k, _) in nodes.items():  # `key: value`: the colon follows the key on its line (not an explicit `?` key)
+    for k, _ in top.value:  # `key: value` for every key: the colon follows it on its line (not an explicit `?` key)
         if not fm_lines[k.end_mark.line][k.end_mark.column:].lstrip().startswith(':'):
-            raise review.FrontmatterError(f"cannot locate the value of {key!r}; write it as `{key}: value`")
+            raise review.FrontmatterError(f"cannot read the key on frontmatter line {k.start_mark.line + 1}; "
+                                          "write every field as `key: value`")
     return nodes
 
 
@@ -514,6 +511,24 @@ def process_file(filepath, incremental_since=None):
 # Main
 # ---------------------------------------------------------------------------
 
+def uncommitted(files):
+    """Scanned files whose owned metadata in the working tree differs from HEAD's copy. The push sends HEAD, so a
+    rewrite counts as done only once it is committed: a retry before then finds nothing to write but still stops."""
+    pending = []
+    for filepath in files:
+        rel = os.path.relpath(filepath, REPO_ROOT)
+        with open(filepath, 'r', encoding='utf-8', newline='') as f:
+            here = parse_front_matter(f.read())
+        r = subprocess.run(['git', 'cat-file', 'blob', 'HEAD:' + rel], capture_output=True, cwd=REPO_ROOT)
+        try:
+            there = parse_front_matter(r.stdout.decode('utf-8')) if r.returncode == 0 else None
+        except (review.FrontmatterError, UnicodeDecodeError):  # HEAD's copy is unreadable; the working tree's is fine
+            there = None
+        if (here and here[1]) != (there and there[1]):
+            pending.append(rel)
+    return pending
+
+
 def process_all(files, mode_of):
     """Process each file; return (paths rewritten, errors). One bad file does not stop the others."""
     written, errors = [], []
@@ -556,15 +571,18 @@ def main():
 
     if errors:
         # The cursor stays put so the next run retries these files.
-        print("\nadd-metadata: frontmatter this script will not rewrite (cursor not advanced):\n  " + "\n  ".join(errors),
-              file=sys.stderr)
+        if written:
+            print("\nadd-metadata: metadata updated, commit these:\n  " + "\n  ".join(written), file=sys.stderr)
+        print("\nadd-metadata: frontmatter this script will not rewrite, fix these by hand (cursor not advanced):\n  "
+              + "\n  ".join(errors), file=sys.stderr)
         sys.exit(1)
     print(f"\nDone! Updated {len(written)}/{len(files)} agent files.")
-    if written:
+    pending = sorted(set(written) | set(uncommitted(files)))
+    if pending:
         # not committed yet: the next run scans the same range again (the rewrite is idempotent)
         print("Cursor not advanced: commit the updated files, then run again.")
         if fail_on_write:
-            print("add-metadata: metadata updated in:\n  " + "\n  ".join(written), file=sys.stderr)
+            print("add-metadata: metadata updated, commit these:\n  " + "\n  ".join(pending), file=sys.stderr)
             sys.exit(1)
         return
     write_cursor(head_sha)

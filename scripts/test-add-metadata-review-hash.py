@@ -230,7 +230,8 @@ def check_cases():
     except review.FrontmatterError as exc:
         failures.append(f"case null spellings: {exc}")
     # frontmatter the reviewer refuses (anchors could tie an owned value to another field) is never rewritten
-    for label, text in {"anchor on an owned value used elsewhere": "---\n" + base + "source: &s here\ntools: *s\n---\n"}.items():
+    for label, text in {"anchor on an owned value used elsewhere": "---\n" + base + "source: &s here\ntools: *s\n---\n",
+                       "explicit key on a field it does not own": "---\n" + base + "? tools\n: Read\ndivision: x\n---\n"}.items():
         try:
             rewrite(text)
             failures.append(f"case {label}: rewritten")
@@ -266,6 +267,46 @@ def check_unicode_ignore():
     return []
 
 
+def check_retry():
+    """End to end in a scratch repo: the hook's run that rewrites metadata fails, a retry before the rewrite is
+    committed fails too (the cursor would otherwise pass a commit without it), and one after the commit passes. A
+    tracked name that is not UTF-8 does not crash the scan."""
+    import shutil
+    import subprocess
+    env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="alice",
+               GIT_AUTHOR_EMAIL="a@example.invalid", GIT_COMMITTER_NAME="alice", GIT_COMMITTER_EMAIL="a@example.invalid")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        shutil.copytree(ROOT / "scripts", root / "scripts")
+        shutil.copytree(ROOT / ".claude/skills/agent-definition-reviewer", root / ".claude/skills/agent-definition-reviewer")
+        git = lambda *a: subprocess.run(["git", *a], cwd=root, env=env, check=True, capture_output=True).stdout
+        git("init", "-q")
+        (root / "engineering").mkdir()
+        # a version set: 1.0.0 is re-derived from history on each full scan (planned in plans/metadata-hook-and-attribution.md)
+        (root / "engineering" / "engineering-x.md").write_text("---\nname: N\ndescription: D\nversion: 1.2.0\n---\nbody\n")
+        git("add", "-A")
+        blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=root, env=env, input=b"x\n",
+                              check=True, capture_output=True).stdout.decode().strip()
+        subprocess.run([b"git", b"update-index", b"--add", b"--cacheinfo", b"100644," + blob.encode() + b",scripts/\xff.md"],
+                       cwd=root, env=env, check=True, capture_output=True)
+        git("commit", "-qnm", "add agent")
+        run = lambda: subprocess.run([sys.executable, "scripts/add-metadata.py", "--fail-on-write"], cwd=root, env=env,
+                                     capture_output=True, text=True)
+        first, retry = run(), run()
+        git("commit", "-qnam", "metadata")
+        after = run()
+        cursor = (root / ".metadata-scan-cursor").read_text().strip() if (root / ".metadata-scan-cursor").exists() else ""
+        head = git("rev-parse", "HEAD").decode().strip()
+    failures = []
+    if first.returncode != 1 or "engineering/engineering-x.md" not in first.stderr:
+        failures.append(f"retry: first run exit {first.returncode}: {first.stderr}")
+    if retry.returncode != 1 or "engineering/engineering-x.md" not in retry.stderr:
+        failures.append(f"retry: a retry before committing exited {retry.returncode}: {retry.stdout}{retry.stderr}")
+    if after.returncode != 0 or cursor != head:
+        failures.append(f"retry: after committing exit {after.returncode}, cursor {cursor!r}: {after.stderr}")
+    return failures
+
+
 def check_cursor():
     """A cursor naming a commit git no longer has runs a full scan, and a scan that writes files keeps the cursor."""
     failures, gone = [], "0" * 40
@@ -295,6 +336,16 @@ def check_cursor():
             except SystemExit as exc:
                 if not exc.code or "engineering/x.md" not in err.getvalue():
                     failures.append(f"--fail-on-write: exit {exc.code}, {err.getvalue()!r}")
+            # one file rewritten, another refused: both lists reach the hook's stderr
+            meta.process_all = lambda files, mode_of: (["engineering/x.md"], ["engineering/y.md: bad"])
+            err = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                    meta.main()
+            except SystemExit:
+                pass  # exit status checked by the hook; here only what it prints
+            if "engineering/x.md" not in err.getvalue() or "engineering/y.md" not in err.getvalue():
+                failures.append(f"mixed scan: stderr {err.getvalue()!r}")
         finally:
             meta.CURSOR_FILE, meta.get_all_agent_files, meta.process_all, sys.argv = saved
     return failures
@@ -323,6 +374,7 @@ def main():
         failures.append("fixture")
     failures += check_cases()
     failures += check_cursor()
+    failures += check_retry()
     failures += check_unicode_ignore()
     for rel, want in {"engineering/engineering-x.md": True, "engineering/.private/x.md": False, ".claude/x.md": False,
                       "examples/x.md": False, "engineering/example-skill/SKILL.md": False}.items():

@@ -19,7 +19,7 @@ echo "pre-push: Running incremental metadata scan..."
 # The hook never stages or commits (`git add` would sweep in unrelated edits): the scan lists the files it rewrote
 # and fails, so they are committed by hand and the push is run again.
 if ! python3 "$SCRIPT" --fail-on-write; then
-    echo "pre-push: push stopped. Review and commit the files above (the agent-definition-reviewer pre-commit check runs), then push again." >&2
+    echo "pre-push: push stopped. Commit the files listed as updated (the agent-definition-reviewer pre-commit check runs), fix any listed as not rewritten, then push again." >&2
     exit 1
 fi
 

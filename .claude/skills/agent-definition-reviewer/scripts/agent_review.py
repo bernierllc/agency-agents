@@ -320,14 +320,15 @@ REGULAR = {"100644", "100755"}  # git modes of a regular file (120000 is a symli
 
 
 def modes(rev):
-    """{path: (git mode, object id)} at `rev` ("" is the index, where an unmerged path is absent)."""
+    """{git's spelling of a path: (git mode, object id)} at `rev` ("" is the index, where an unmerged path is absent),
+    so a path matches its entry on every side whichever Unicode form each side committed."""
     entries = {}
     for e in (git("ls-files", "-s", "-z") if rev == "" else git("ls-tree", "-r", "-z", rev)).split("\0"):
         if e:
             head, path = e.split("\t", 1)
             f = head.split()  # ls-files: mode oid stage; ls-tree: mode type oid
             if rev != "" or f[2] == "0":
-                entries[path] = (f[0], f[1] if rev == "" else f[2])
+                entries[git_spelling(path)] = (f[0], f[1] if rev == "" else f[2])
     return entries
 
 
@@ -419,7 +420,7 @@ def diffed_files(diff_args, rev, base, parents=()):
     base_modes, parent_modes = (modes(base) if base else {}), [modes(p) for p in parents]
 
     def prior(side, r_rules, path):
-        mode, oid = side.get(path, (None, None))
+        mode, oid = side.get(git_spelling(path), (None, None))
         # never checked as an agent on that side: not a regular file there, or excluded by that side's own rules
         if r_rules is None or mode not in REGULAR or excluded(path, r_rules):
             return None
@@ -427,7 +428,7 @@ def diffed_files(diff_args, rev, base, parents=()):
 
     out = []
     for new, old, added in entries:
-        mode, oid = here.get(new, (None, None))
+        mode, oid = here.get(git_spelling(new), (None, None))
         if skipped(new, rules) or mode == "160000":  # never read what is not checked (a submodule is no file)
             continue
         if in_gemini(new):
@@ -442,6 +443,7 @@ def diffed_files(diff_args, rev, base, parents=()):
     return out
 
 
+@functools.cache  # one listing per run: stamp selects each named path on its own
 def listed():
     """{git's spelling: the path as git lists it} for every root-relative path git lists: tracked, or untracked and
     not git-ignored. One listing, matched by spelling, never a per-path pathspec: git precomposes a pathspec, so it
