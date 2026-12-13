@@ -261,25 +261,33 @@ def status_of(agent, cache):
     return "outdated" if stamped < cache["version"] else "ok"
 
 
+GIT_CWD = None  # the repository root once repo_root() finds it: pathspecs and listings never depend on the caller's cwd
+
+
 def git(*args):
-    r = subprocess.run(["git", *args], capture_output=True)
+    r = subprocess.run(["git", *args], capture_output=True, cwd=GIT_CWD)
     if r.returncode != 0:
         die(f"git {' '.join(args)} failed: {r.stderr.decode('utf-8', 'replace').strip()}")
     return r.stdout.decode("utf-8", "surrogateescape")  # no newline translation: a path may hold a carriage return
 
 
 def git_ok(*args):
-    return subprocess.run(["git", *args], capture_output=True).returncode == 0
+    return subprocess.run(["git", *args], capture_output=True, cwd=GIT_CWD).returncode == 0
 
 
 def repo_root():
-    r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
-    return Path(r.stdout.removesuffix("\n")) if r.returncode == 0 else None
+    """The repository root (None outside git); every later git call runs there."""
+    global GIT_CWD
+    r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True)
+    if r.returncode != 0:
+        return None
+    GIT_CWD = r.stdout.decode("utf-8", "surrogateescape").removesuffix("\n")  # bytes: a root may hold a carriage return
+    return Path(GIT_CWD)
 
 
 def blob(rev, path):
     """The entry's bytes at `rev` ("" is the index), or None when it is not there (a symlink's bytes are its target)."""
-    r = subprocess.run(["git", "show", f"{rev}:{path}"], capture_output=True)
+    r = subprocess.run(["git", "show", f"{rev}:{path}"], capture_output=True, cwd=GIT_CWD)
     return r.stdout if r.returncode == 0 else None
 
 
@@ -368,13 +376,16 @@ def diffed_files(diff_args, rev, base, parents=()):
             i += 2
         if new.endswith(".md"):
             entries.append((new, old, status[0] == "A"))
-    base_rules, parent_rules = (ignore_rules(base) if base else []), [ignore_rules(p) for p in parents]
+    # an old side whose ignore file is invalid has no baseline: its files are checked as new (a repair commit passes)
+    base_rules, parent_rules = (ignore_rules(base, False) if base else []), [ignore_rules(p, False) for p in parents]
     rules, here = ignore_rules(rev), modes(rev)
     base_modes, parent_modes = (modes(base) if base else {}), [modes(p) for p in parents]
 
     def prior(r, mode_of, r_rules, path):
         # never checked as an agent on that side: not a regular file there, or excluded by that side's own rules
-        return None if mode_of.get(path) not in REGULAR or excluded(path, r_rules) else decode(blob(r, path))
+        if r_rules is None or mode_of.get(path) not in REGULAR or excluded(path, r_rules):
+            return None
+        return decode(blob(r, path))
 
     out = []
     for new, old, added in entries:
@@ -429,10 +440,10 @@ def select(paths, all_files, root, base):
             else:
                 rels.append(rel)
         elif p.is_dir() and not p.is_symlink():
-            rels += [q for q in git_md(spec(rel)) if q.endswith(".md")] if root else walk_md(p, base)
+            rels += [q for q in git_md(spec(rel)) if q.endswith(".md") and not below_ignored_link(q)] if root else walk_md(p, base)
         elif not os.path.lexists(p):
             die(f"no such file or directory: {given}")
-        elif root and not git_md(spec(rel)):
+        elif root and rel not in git_md(spec(rel)):  # exact: a pathspec also lists what is tracked below a link
             print(f"agent-definition-reviewer: skipped {given}: git-ignored", file=sys.stderr)
         else:
             rels.append(rel)
@@ -456,17 +467,31 @@ def skipped(rel, patterns):
     return Path(rel).name == "SKILL.md" or ignored(rel, patterns)
 
 
-def ignore_rules(rev):
-    """The ignore patterns at `rev` ("" is the index). Dies unless the entry there is absent or a regular file."""
+def ignore_rules(rev, strict=True):
+    """The ignore patterns at `rev` ("" is the index). An entry there that is not a regular UTF-8 file dies, or with
+    strict=False returns None (that side has no usable rules)."""
     entries = modes(rev)
     mode = entries.get(IGNORE_FILE)
+    where = rev or "the index"
     if (mode is not None and mode not in REGULAR) or any(p.startswith(IGNORE_FILE + "/") for p in entries):
-        die(f"{IGNORE_FILE} must be a regular file (it is not at {rev or 'the index'})")
-    return parse_ignores(decode(blob(rev, IGNORE_FILE)))
+        return bad_ignores(f"it is not a regular file at {where}", strict)
+    return parse_ignores(blob(rev, IGNORE_FILE) if mode else None, where, strict)
 
 
-def parse_ignores(text):
-    return [l.strip() for l in (text or "").splitlines() if l.strip() and not l.lstrip().startswith("#")]
+def bad_ignores(why, strict):
+    if strict:
+        die(f"{IGNORE_FILE} must be a regular UTF-8 file ({why})")
+    return None
+
+
+def parse_ignores(data, where, strict=True):
+    """Patterns from the file's bytes (None: no file). Only the exact name counts, so callers pass bytes they found
+    under it."""
+    try:
+        text = (data or b"").decode("utf-8")
+    except UnicodeDecodeError:
+        return bad_ignores(f"it is not UTF-8 at {where}", strict)
+    return [l.strip() for l in text.splitlines() if l.strip() and not l.lstrip().startswith("#")]
 
 
 def ignored(rel, patterns):
@@ -475,9 +500,11 @@ def ignored(rel, patterns):
 
 def working_rules(base):
     f = base / IGNORE_FILE
-    if os.path.lexists(f) and (f.is_symlink() or not f.is_file()):
-        die(f"{IGNORE_FILE} must be a regular file")
-    return parse_ignores(f.read_text(encoding="utf-8") if f.is_file() else None)
+    if IGNORE_FILE not in os.listdir(base):  # exact name: on a case-insensitive disk `.AGENT-REVIEW-IGNORE` opens as f
+        return []
+    if f.is_symlink() or not f.is_file():
+        bad_ignores("it is not a regular file in the working tree", True)
+    return parse_ignores(f.read_bytes(), "the working tree")
 
 
 def cmd_check(args):
@@ -587,10 +614,10 @@ def set_stamp(raw, agent, value, digest):
 
 
 def cmd_stamp(args):
-    cache = load_cache()
     root = repo_root()
     base = Path(os.path.realpath(root or os.getcwd()))
     patterns = working_rules(base)  # a bad ignore file is a usage error, before the cache says anything
+    cache = load_cache()
     if cache["stale"]:
         print(f"agent-definition-reviewer: the guidance cache was last checked {cache['age_days']} days ago; refresh it before stamping (SKILL.md, Refresh).", file=sys.stderr)
         return 1

@@ -122,7 +122,8 @@ It rewrites only the fields it owns (`version`, `author`, `contributors`, `sourc
 4. Set `source: bernierllc/agency-agents` for fork-originated agents
 5. Write the agent personality, mission, workflows, and deliverables
 6. Add the agent to the README roster table in the correct division section
-7. Commit and push — the pre-push hook will finalize metadata
+7. Review and stamp it: follow the agent-definition-reviewer skill (`.claude/skills/agent-definition-reviewer/SKILL.md`), then run `python3 .claude/skills/agent-definition-reviewer/scripts/agent_review.py stamp <file>`. The pre-commit hook and CI block an `unreviewed` agent.
+8. Commit and push — the pre-push hook will finalize metadata
 
 ## Upstream Sync
 

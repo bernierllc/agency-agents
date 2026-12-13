@@ -350,6 +350,8 @@ def parse_front_matter(content):
         if key not in agent.data:
             continue
         value = agent.data[key]
+        if key == 'contributors' and value is None:  # `contributors:` alone, as this script once wrote an empty list
+            value = []
         if key == 'contributors' and isinstance(value, str):
             value = [c.strip() for c in value.split(',') if c.strip()]
         ok = all(isinstance(c, str) for c in value) if key == 'contributors' and isinstance(value, list) else isinstance(value, str)
@@ -362,6 +364,8 @@ def parse_front_matter(content):
 def value_end(raw):
     """Index of the first line after an owned field's value, from YAML's end mark (read with the final newline, as the
     reviewer reads it). Lines from there on are blank or comments: YAML reads them as no part of the value."""
+    if re.match(r'\s*\?(\s|$)', raw[0]):  # an explicit `?` key: its value is not on the key's lines
+        raise review.FrontmatterError(f"cannot locate the value of {raw[0].strip()!r} on its own; write it as `key: value`")
     try:
         node = review.yaml.compose('\n'.join(line.rstrip('\r') for line in raw) + '\n', Loader=review._Loader).value[0][1]
     except (review.yaml.YAMLError, AttributeError, IndexError) as exc:
@@ -501,6 +505,7 @@ def process_all(files, mode_of):
 
 def main():
     full_mode = '--full' in sys.argv
+    review_ignores()  # a bad .agent-review-ignore stops every scan, even one with nothing to select
 
     head_sha = get_head_sha()
     cursor_sha = read_cursor()
