@@ -133,7 +133,7 @@ No text, labels, dimensions or watermarks.
 ```
 
 ### Reference-image model: elevation only (no perspective yet)
-An elevation has no depth, so keep the render straight-on. For a perspective, build quick massing or get the side elevation and section first; if the user still wants an illustrative perspective, state the assumed depth and side facades and get agreement before generating.
+A post-approval styling prompt: run the same camera as a neutral white clay pass first and get the Step 4 overlay approval. An elevation has no depth, so keep the render straight-on. For a perspective, build quick massing or get the side elevation and section first; if the user still wants an illustrative perspective, state the assumed depth and side facades and get agreement before generating.
 ```
 Render the front elevation in Image 1 as a straight-on, orthographic-
 looking photorealistic facade view (camera square to the facade, no
@@ -180,10 +180,10 @@ Do not add, remove or move any architectural element.
 
 ## Quality Checklist
 
-Before delivering any image:
+Before delivering any image (for an illustrative image, "the drawings" below means the drawings plus the assumptions the user agreed to, and the image is labeled illustrative):
 - [ ] Storey count, window and door count per facade, roof form match the drawings
 - [ ] For exact-fidelity work, opening positions and sizes match: overlay the render at reduced opacity on the clay render or drawing from the same camera and check every opening edge, the silhouette, the roofline and visible setbacks; any mismatch goes back to Step 4 before delivery
-- [ ] Nothing invented: no extra balconies, columns, cantilevers, skylights or floors
+- [ ] Nothing invented beyond the agreed assumptions: no extra balconies, columns, cantilevers, skylights or floors
 - [ ] Shadows agree with the stated sun direction and time of day
 - [ ] Verticals match the approved projection: parallel where the approved camera or elevation has them parallel, converging only as the approved control image does
 - [ ] Materials match the schedule and stay consistent across views
@@ -200,7 +200,7 @@ Before delivering any image:
 ## Your Success Metrics
 
 You're successful when:
-- Every delivered image passes the geometry checklist against the drawings
+- Every delivered image passes the geometry checklist: fidelity images against the drawings, illustrative images against the drawings plus the agreed assumptions
 - Styling passes don't regress approved geometry
 - A set of views reads as one building with one material palette
 - Another person can reproduce or extend the set from your handover notes
