@@ -347,6 +347,11 @@ def check_retry():
         for kind, r in (("full", full), ("incremental", incremental)):
             if r.returncode != 0:
                 failures.append(f"retry: the {kind} scan stopped on a UTF-16 Markdown file: {r.stdout}{r.stderr}")
+        try:  # the hash sweep reads it as the hook does: not an agent
+            if sweep([root / "engineering" / "notes.md"], root)[0]:
+                failures.append("hash sweep: a UTF-16 note was read as an agent")
+        except UnicodeDecodeError as exc:
+            failures.append(f"hash sweep: a UTF-16 note crashed it: {exc}")
         # that note made a UTF-8 agent with no version: its UTF-16 history is no version of it, in either scan
         (root / "engineering" / "notes.md").write_text("---\nname: N\ndescription: D\n---\nbody\n")
         git("commit", "-qnam", "notes become an agent")
@@ -357,6 +362,31 @@ def check_retry():
             r = run()
             if r.returncode != 1 or "Traceback" in r.stderr or "version:" not in (root / "engineering" / "notes.md").read_text():
                 failures.append(f"retry: the {kind} scan of a UTF-16 note made an agent: exit {r.returncode}: {r.stderr}")
+        git("commit", "-qnam", "metadata", "--allow-empty")
+        # a UTF-8 agent saved once as UTF-16 and restored has one version: the round trip is no change
+        trip = root / "engineering" / "engineering-trip.md"
+        body = "---\nname: T\ndescription: D\n---\nbody\n"
+        trip.write_text(body)
+        git("add", str(trip))
+        git("commit", "-qnm", "trip")
+        trip.write_bytes(body.encode("utf-16"))
+        git("commit", "-qnam", "fix: utf-16 save")
+        trip.write_text(body)
+        git("commit", "-qnam", "fix: utf-8 again")
+        (root / ".metadata-scan-cursor").unlink(missing_ok=True)
+        run()
+        if "version: 1.0.0" not in trip.read_text():
+            failures.append(f"version: a UTF-16 round trip counted as a change: {trip.read_text()!r}")
+        git("commit", "-qnam", "metadata", "--allow-empty")
+        # git configured to log in Latin-1: names and subjects are still read as UTF-8
+        git("config", "i18n.logOutputEncoding", "ISO-8859-1")
+        trip.write_text(trip.read_text() + "more\n")
+        subprocess.run(["git", "commit", "-qnam", "feat: caf\u00e9"], cwd=root, check=True, capture_output=True,
+                       env=dict(env, GIT_AUTHOR_NAME="Jos\u00e9", GIT_AUTHOR_EMAIL="j@example.invalid"))
+        latin = run()
+        git("config", "--unset", "i18n.logOutputEncoding")
+        if "Traceback" in latin.stderr or "Jos\u00e9" not in trip.read_text():
+            failures.append(f"encoding: a Latin-1 log garbled or crashed the scan: {latin.stderr} {trip.read_text()!r}")
         git("commit", "-qnam", "metadata", "--allow-empty")
         if sys.platform == "darwin":  # a name committed decomposed before precomposition was enabled is found in HEAD
             import unicodedata
@@ -426,10 +456,11 @@ def check_cursor():
     return failures
 
 
-def main():
+def sweep(paths, root=ROOT):
+    """(agents checked, rewrites refused, paths whose review hash a rewrite changes) over `paths`."""
     checked, refused, failures = 0, 0, []
-    for path in meta.get_all_agent_files():  # what add-metadata.py --full would rewrite, by its own rules
-        rel = str(Path(path).relative_to(ROOT))
+    for path in paths:
+        rel = str(Path(path).relative_to(root))
         text = meta.read_text(path)
         before = review_hash(text, rel) if text is not None else None  # not UTF-8: not an agent
         if before is None:
@@ -442,6 +473,11 @@ def main():
             continue  # refused: add-metadata.py stops the scan and leaves the file as written, so its hash holds
         if after != before:
             failures.append(rel)
+    return checked, refused, failures
+
+
+def main():
+    checked, refused, failures = sweep(meta.get_all_agent_files())  # what add-metadata.py --full would rewrite
     # the fixture case add-metadata.py used to break: a value continued onto indented lines, and a block list
     fixture = ("---\nname: \"Quoted: Name\"\ndescription: >\n  Folded text.\nmcpServers:\n  {github: {command: gh}}\n"
                "tools:\n  - Read\n  # a comment\n  - Grep\nversion: 1.0.0\n---\n\n    indented body\n")

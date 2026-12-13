@@ -176,8 +176,8 @@ def git_exact(*argv):
 
 
 def git_log(filepath, *args):
-    """`git log <args>` output for one scanned file."""
-    return git_exact('log', *args, '--', tree_path(filepath)).decode('utf-8', 'replace')  # git logs in UTF-8
+    """`git log <args>` output for one scanned file, in UTF-8 whatever `i18n.logOutputEncoding` says."""
+    return git_exact('log', '--encoding=UTF-8', *args, '--', tree_path(filepath)).decode('utf-8', 'replace')
 
 
 def get_original_author(filepath):
@@ -227,17 +227,20 @@ def derive_version_from_history(filepath):
       - 'rewrite', 'refactor' with large diff = major
     """
     rel = tree_path(filepath)
-    # Get commit SHAs oldest-first (reverse) that touched this file
-    shas = [s.strip() for s in git_log(filepath, '--format=%H', '--reverse').strip().split('\n') if s.strip()]
-
-    if len(shas) <= 1:
-        return '1.0.0'
+    # The file's versions, oldest first: each distinct UTF-8 text it had. A snapshot that is not UTF-8 (a note that
+    # later became an agent, an editor's UTF-16 save) or empty (deleted) is no version of an agent, and a commit that
+    # leaves the text as it was (say, back from such a snapshot) is no change.
+    versions = []
+    for line in git_log(filepath, '--reverse', '--format=%H %s').splitlines():
+        sha, _, subject = line.partition(' ')
+        text = review.decode(git_exact('show', f'{sha}:{rel}'))
+        if text and (not versions or text != versions[-1][2]):
+            versions.append((sha, subject.lower(), text))
 
     major, minor, patch = 1, 0, 0
 
-    for i, sha in enumerate(shas[1:], 1):
-        # Get the diff stat for this commit on this file
-        stat_line = git_exact('diff', '--numstat', f'{shas[i-1]}..{sha}', '--', rel).decode('utf-8', 'replace').strip()
+    for (prev_sha, _, prev), (sha, subject, _) in zip(versions, versions[1:]):
+        stat_line = git_exact('diff', '--numstat', f'{prev_sha}..{sha}', '--', rel).decode('utf-8', 'replace').strip()
         added, deleted = 0, 0
         if stat_line:
             parts = stat_line.split('\t')
@@ -249,21 +252,7 @@ def derive_version_from_history(filepath):
                     pass
 
         total_changed = added + deleted
-
-        # Get the commit subject for conventional commit hints
-        msg_result = subprocess.run(
-            ['git', 'log', '-1', '--format=%s', sha],
-            capture_output=True, text=True, cwd=REPO_ROOT
-        )
-        subject = msg_result.stdout.strip().lower()
-
-        # Get the file size at the previous commit for percentage calculation
-        prev = review.decode(git_exact('show', f'{shas[i-1]}:{rel}'))
-        if prev is None:  # not UTF-8 then (say, a UTF-16 note later made an agent): not a version of an agent
-            continue
-        prev_lines = len(prev.split('\n')) if prev else 1
-
-        change_ratio = total_changed / max(prev_lines, 1)
+        change_ratio = total_changed / max(len(prev.split('\n')), 1)
 
         # Classify the change
         if change_ratio > 0.6 or ('rewrite' in subject or 'rename' in subject and total_changed > 50):
