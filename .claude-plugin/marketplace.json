@@ -31,6 +31,7 @@
       "strict": false,
       "category": "design",
       "agents": [
+        "./design/design-architectural-visualization.md",
         "./design/design-brand-guardian.md",
         "./design/design-experience-designer.md",
         "./design/design-image-prompt-engineer.md",
