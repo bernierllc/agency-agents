@@ -181,14 +181,24 @@ def read_agent_or_none(text):
         return None
 
 
+def canonical(value):
+    """A value as JSON-ready data that ignores mapping key order but keeps list order. Plain data only (check_subset):
+    str, int, float, bool, None, dates, lists and dicts, so repr is stable; a mapping becomes a JSON object, which no
+    list or scalar does."""
+    if isinstance(value, dict):
+        return {"map": sorted((repr(k), canonical(v)) for k, v in value.items())}
+    if isinstance(value, list):
+        return [canonical(v) for v in value]
+    return repr(value)
+
+
 def content_hash(agent):
     """What a reviewer reviewed, as the tools that load the agent read it: every non-bookkeeping frontmatter value as
     YAML reads it (so quoting, folding, comments and key order do not count) and the body with CRLF read as LF (git
-    may convert line endings between the working tree and a commit) and without the blank lines before it (which
-    agency-agents add-metadata.py rewrites)."""
-    body = agent.body.replace("\r\n", "\n").lstrip("\n")
-    # plain data only (check_subset): str, int, float, bool, None, dates, lists and dicts, so repr is stable
-    meaning = sorted((repr(k), repr(v)) for k, v in agent.data.items() if k not in BOOKKEEPING)
+    may convert line endings between the working tree and a commit) and without the blank or whitespace-only lines
+    before it (which agency-agents add-metadata.py rewrites). Mapping key order does not count at any depth."""
+    body = re.sub(r"\A(?:[ \t]*\n)+", "", agent.body.replace("\r\n", "\n"))
+    meaning = sorted((repr(k), canonical(v)) for k, v in agent.data.items() if k not in BOOKKEEPING)
     digest = hashlib.sha256(json.dumps([meaning, body], ensure_ascii=False).encode()).hexdigest()
     return "sha256:" + digest[:16]
 
@@ -290,6 +300,21 @@ def decode(data):
         return None
 
 
+def in_gemini(rel):
+    return ".gemini" in Path(rel).parts
+
+
+def repo_rel(path, base):
+    """The path as given, relative to base, without following any link (so ignore and scope rules see the link)."""
+    return Path(os.path.relpath(os.path.abspath(path), base)).as_posix()
+
+
+def link_on_path(rel, base):
+    """True when the file, or a directory on its path below base, is a symlink."""
+    parts = Path(rel).parts
+    return any((base / Path(*parts[:i])).is_symlink() for i in range(1, len(parts) + 1))
+
+
 def merge_heads():
     f = Path(git("rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD").strip())
     return f.read_text().split() if f.is_file() else []
@@ -317,14 +342,15 @@ def diffed_files(diff_args, rev, base, parents=()):
         text = LINK if new in links else blob(rev, new)
         if text is None:
             die(f"cannot read {new} at {rev or 'the index'}")
-        priors = [None if added or base is None else decode(blob(base, old))]  # a link's bytes are its target: not an agent
+        # a link's bytes are its target: not an agent; nor is a Gemini definition, which is never reviewed
+        priors = [None if added or base is None or in_gemini(old) else decode(blob(base, old))]
         priors += [decode(blob(p, new)) for p in parents]
         out.append((new, text, priors))
     return out
 
 
 def ls_md(*pathspecs):
-    # git pathspec `*` crosses directories, so `dir/*.md` is every .md below dir.
+    # git pathspec `*` crosses directories, so `*.md` is every .md below the current directory.
     out = git("ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate", "--", *pathspecs)
     return [Path(p) for p in out.split("\0") if p]
 
@@ -335,7 +361,9 @@ def tree_files(paths, all_files, root):
         found = ls_md("*.md") if root else sorted(Path(".").rglob("*.md"))
     for p in map(Path, paths):
         if p.is_dir():
-            found += ls_md(f"{p.as_posix().rstrip('/')}/*.md") if root else sorted(p.rglob("*.md"))
+            # a literal pathspec: a directory named like a glob (`eng[old]`) is still that directory
+            found += ([q for q in ls_md(f":(literal){p.as_posix().rstrip('/')}") if q.name.endswith(".md")] if root
+                      else sorted(p.rglob("*.md")))
         elif p.is_file():
             found.append(p)
         else:
@@ -378,15 +406,21 @@ def cmd_check(args):
     patterns = parse_ignores(ignores)
     rows = []
     for path, text, priors in files:
-        rel = path if diff_mode else Path(os.path.relpath(Path(path).resolve(), (root or Path.cwd()).resolve())).as_posix()
+        rel = path
+        if not diff_mode:
+            base = root or Path.cwd()
+            rel = repo_rel(path, base)
+            if link_on_path(rel, base):
+                text = LINK
         if Path(path).name == "SKILL.md" or ignored(rel, patterns):
             continue
-        if ".gemini" in Path(rel).parts:
+        if in_gemini(rel):
             print(f"agent-definition-reviewer: skipped {path}: Gemini CLI rejects frontmatter keys it does not know, "
                   "so it cannot carry a stamp", file=sys.stderr)
             continue
         if text is LINK:
-            print(f"agent-definition-reviewer: {path}: a symlink; agent definitions must be regular files (list it in "
+            print(f"agent-definition-reviewer: {path}: a symlink or inside a symlinked directory; agent definitions must "
+                  f"be regular files (list it in "
                   f"{IGNORE_FILE} if it is not one)", file=sys.stderr)
             rows.append((path, "malformed"))
             continue
@@ -459,9 +493,11 @@ def cmd_stamp(args):
     for p in map(Path, args.paths):
         if not p.is_file():
             die(f"no such file: {p}")
-        if p.is_symlink():
-            die(f"{p} is a symlink; stamp the file it points to")
-        if ".gemini" in p.resolve().parts:
+        base = repo_root() or Path.cwd()
+        rel = repo_rel(p, base)
+        if link_on_path(rel, base):
+            die(f"{p} is a symlink or inside a symlinked directory; stamp the file itself")
+        if in_gemini(rel):
             die(f"{p}: Gemini CLI rejects frontmatter keys it does not know, so it cannot carry a stamp")
         raw = p.read_bytes().decode("utf-8")  # bytes, so CRLF is not translated on the way in or out
         try:
