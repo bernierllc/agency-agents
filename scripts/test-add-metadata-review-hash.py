@@ -65,8 +65,6 @@ def check_cases():
         "field named raw": "---\n" + base + "raw: keep me\nversion: 1.0.0\n---\nbody\n",
         "crlf": "---\r\n" + base.replace("\n", "\r\n") + "version: 1.0.0\r\n---\r\nbody\r\n",
         "opening delimiter with trailing spaces": "---  \n" + base + "---\nbody\n",
-        "comments on owned values": "---\n" + base + "version: 1.0.0 # bootstrap\ncontributors:\n  - helper # previous\n"
-                                    "---\nbody\n",
         "body without a blank line": "---\n" + base + "---\nbody\n",
         "comment introducing the next field": "---\n" + base + "division: x\n\n# tools the agent may use\ntools: Read\n"
                                               "---\nbody\n",
@@ -83,30 +81,23 @@ def check_cases():
                 and not line.startswith("  - ")]  # comment and blank lines included: they are never owned
         if [line for line in out.split("\n") if line in kept] != kept:
             failures.append(f"case {label}: a line it does not own changed")
-    if owned_values(cases["comments on owned values"]) != {"version": "1.0.0", "contributors": ["helper"]}:
-        failures.append("comments were read as part of owned values")
-    # comments on owned lines survive: on the key line, and on a contributor that stays listed
-    text = ("---\n" + base + "division: stale # division rationale\nversion: \"1 # not a comment\"\n"
-            "contributors: # from git\n  - helper # previous\n---\nbody\n")
-    out = rewrite(text, dict(division="engineering", version="2.0.0", contributors=["helper", "new"]))
-    for line in ("division: engineering # division rationale", "version: 2.0.0", "contributors: # from git",
-                 "  - helper # previous"):
-        if line not in out.split("\n"):
-            failures.append(f"case owned-line comments: {line!r} missing from the rewrite")
-    # any shape: the key-line comment is found by YAML tokens, contributors come out as a two-space block list
+    # lines after an owned value stay as written, even after a block scalar whose end YAML places past blank lines
+    text = "---\n" + base + "division: >-\n  stale\n\n# tools the agent may use\ntools: Read\n---\nbody\n"
+    out = rewrite(text, dict(division="engineering"))
+    if "division: engineering\n\n# tools the agent may use\ntools: Read\n" not in out:
+        failures.append(f"case comment after a block scalar: rewritten as {out!r}")
+    # any shape: contributors come out as a two-space block list of quoted names
     shapes = {
-        "flow contributors": ("contributors: [helper] # people\n", ["contributors: # people", '  - "helper"']),
-        "unindented block list": ("contributors:\n- helper # a\n", ["contributors:", "  - helper # a"]),
-        "four-space block list": ("contributors:\n    - helper # a\n", ["contributors:", "  - helper # a"]),
-        "block scalar header": ("division: >- # rationale\n  stale\n", ["division: engineering # rationale"]),
-        "space before the colon": ("division : stale # why\n", ["division: engineering # why"]),
+        "flow contributors": ("contributors: [helper]\n", ["contributors:", '  - "helper"']),
+        "unindented block list": ("contributors:\n- helper\n", ["contributors:", '  - "helper"']),
+        "four-space block list": ("contributors:\n    - helper\n", ["contributors:", '  - "helper"']),
+        "block scalar": ("division: >-\n  stale\n", ["division: engineering"]),
+        "space before the colon": ("division : stale\n", ["division: engineering"]),
     }
     for label, (fields, expected) in shapes.items():
         text = "---\n" + base + fields + "---\nbody\n"
-        want = dict(division="engineering") if "division" in fields else dict(contributors=["helper"])
+        want = dict(division="engineering") if "division" in fields else dict(contributors=["helper", "z"])
         if "contributors" in want:
-            want["version"] = "2.0.0"  # forces a rewrite while the contributor list stays the same
-            want["contributors"] = ["helper", "z"]
             expected = expected + ['  - "z"']
         try:
             out = rewrite(text, want)
@@ -118,12 +109,27 @@ def check_cases():
                 failures.append(f"case {label}: {line!r} missing from the rewrite")
         if owned_values(out) != {**owned_values(text), **want}:
             failures.append(f"case {label}: owned values read back as {owned_values(out)}")
-    # a comment the rewrite cannot place is refused, never dropped
-    try:
-        rewrite("---\n" + base + "contributors: [helper,\n  other, # a\n  more]\n---\n", dict(contributors=["z"]))
-        failures.append("case comment inside a flow list: dropped instead of refused")
-    except review.FrontmatterError:
-        pass
+    # a `#` anywhere in a changed owned value's lines is refused, never dropped or turned into a comment
+    refused = {
+        "key-line comment": ("division: stale # why\n", dict(division="engineering")),
+        "comment on a contributor": ("contributors:\n  - helper # previous\n", dict(contributors=["z"])),
+        "comment before a contributor": ("contributors:\n  - # release maintainer\n    \"bob\"\n", dict(contributors=["z"])),
+        "comment inside a flow list": ("contributors: [helper,\n  other, # a\n  more]\n", dict(contributors=["z"])),
+        "comment after a multi-line flow list": ("contributors: [alice,\n  bob] # maintainers\n", dict(contributors=["z"])),
+        "block scalar text that looks like a comment": ("division: >-\n  # maintainers\n", dict(division="engineering")),
+        "empty block scalar with a header comment last": ("division: >- # keep this note\n", dict(division="engineering")),
+        "# inside a quoted value": ('version: "1 # not a comment"\n', dict(version="2.0.0")),
+    }
+    for label, (fields, want) in refused.items():
+        try:
+            out = rewrite("---\n" + base + fields + "---\nbody\n", want)
+            failures.append(f"case {label}: rewritten as {out!r} instead of refused")
+        except review.FrontmatterError:
+            pass
+    # an unchanged field with a comment is left alone
+    text = "---\n" + base + "division: x # why\nversion: 1.0.0\n---\nbody\n"
+    if "division: x # why" not in rewrite(text, dict(division="x", version="2.0.0")).split("\n"):
+        failures.append("case unchanged commented field: rewritten")
     for label, text in {"duplicate owned key": "---\n" + base + "division: a\ndivision: b\n---\n",
                         "duplicate key": "---\n" + base + "tools: a\ntools: b\n---\n"}.items():
         try:
@@ -150,7 +156,7 @@ def check_cases():
 
 
 def main():
-    checked, failures = 0, []
+    checked, refused, failures = 0, 0, []
     for path in meta.get_all_agent_files():  # what add-metadata.py --full would rewrite, by its own rules
         rel = str(Path(path).relative_to(ROOT))
         text = Path(path).read_text(encoding="utf-8")
@@ -158,7 +164,11 @@ def main():
         if before is None:
             continue
         checked += 1
-        after = review_hash(rewrite(text), rel)
+        try:
+            after = review_hash(rewrite(text), rel)
+        except meta.review.FrontmatterError:
+            refused += 1
+            continue  # refused: add-metadata.py stops the scan and leaves the file as written, so its hash holds
         if after != before:
             failures.append(rel)
     # the fixture case add-metadata.py used to break: a value continued onto indented lines, and a block list
@@ -178,8 +188,8 @@ def main():
             failures.append("a path in .agent-review-ignore is treated as an agent")
     finally:
         meta.review_ignores = ignores
-    if checked < 100:
-        failures.append(f"only {checked} agent definitions found; expected the repo's agents")
+    if checked - refused < 100:
+        failures.append(f"only {checked - refused} of {checked} agent definitions rewritten; expected the repo's agents")
     if failures:
         print("add-metadata.py rewrite changes the review hash of:\n  " + "\n  ".join(failures), file=sys.stderr)
         return 1
