@@ -163,25 +163,32 @@ def get_all_agent_files():
 # Git metadata helpers
 # ---------------------------------------------------------------------------
 
+def tree_path(filepath):
+    """A scanned file's path as HEAD's tree spells it (scanned files come from that tree)."""
+    return os.path.relpath(filepath, REPO_ROOT).replace(os.sep, '/')
+
+
+def git_exact(*argv):
+    """stdout of a git command naming a scanned file by its exact tree path: git would otherwise precompose a name
+    committed decomposed, or read glob characters in it, and miss its history."""
+    return subprocess.run(['git', '--literal-pathspecs', '-c', 'core.precomposeUnicode=false', *argv],
+                          capture_output=True, text=True, cwd=REPO_ROOT).stdout
+
+
+def git_log(filepath, *args):
+    """`git log <args>` output for one scanned file."""
+    return git_exact('log', *args, '--', tree_path(filepath))
+
+
 def get_original_author(filepath):
     """Get the original author of a file from git log."""
-    rel = os.path.relpath(filepath, REPO_ROOT)
-    result = subprocess.run(
-        ['git', 'log', '--diff-filter=A', '--format=%an', '--', rel],
-        capture_output=True, text=True, cwd=REPO_ROOT
-    )
-    authors = result.stdout.strip().split('\n')
+    authors = git_log(filepath, '--diff-filter=A', '--format=%an').strip().split('\n')
     return authors[-1] if authors and authors[-1] else 'Unknown'
 
 
 def get_all_contributors(filepath):
     """Get all unique contributors to a file."""
-    rel = os.path.relpath(filepath, REPO_ROOT)
-    result = subprocess.run(
-        ['git', 'log', '--format=%an', '--', rel],
-        capture_output=True, text=True, cwd=REPO_ROOT
-    )
-    names = result.stdout.strip().split('\n')
+    names = git_log(filepath, '--format=%an').strip().split('\n')
     seen = set()
     unique = []
     for name in names:
@@ -194,12 +201,7 @@ def get_all_contributors(filepath):
 
 def get_contributors_since(filepath, since_sha):
     """Get contributors to a file since a given commit."""
-    rel = os.path.relpath(filepath, REPO_ROOT)
-    result = subprocess.run(
-        ['git', 'log', f'{since_sha}..HEAD', '--format=%an', '--', rel],
-        capture_output=True, text=True, cwd=REPO_ROOT
-    )
-    names = result.stdout.strip().split('\n')
+    names = git_log(filepath, f'{since_sha}..HEAD', '--format=%an').strip().split('\n')
     seen = set()
     unique = []
     for name in names:
@@ -224,14 +226,9 @@ def derive_version_from_history(filepath):
       - 'fix', 'chore', 'docs', 'style' = patch
       - 'rewrite', 'refactor' with large diff = major
     """
-    rel = os.path.relpath(filepath, REPO_ROOT)
-
+    rel = tree_path(filepath)
     # Get commit SHAs oldest-first (reverse) that touched this file
-    result = subprocess.run(
-        ['git', 'log', '--format=%H', '--reverse', '--', rel],
-        capture_output=True, text=True, cwd=REPO_ROOT
-    )
-    shas = [s.strip() for s in result.stdout.strip().split('\n') if s.strip()]
+    shas = [s.strip() for s in git_log(filepath, '--format=%H', '--reverse').strip().split('\n') if s.strip()]
 
     if len(shas) <= 1:
         return '1.0.0'
@@ -240,11 +237,7 @@ def derive_version_from_history(filepath):
 
     for i, sha in enumerate(shas[1:], 1):
         # Get the diff stat for this commit on this file
-        stat_result = subprocess.run(
-            ['git', 'diff', '--numstat', f'{shas[i-1]}..{sha}', '--', rel],
-            capture_output=True, text=True, cwd=REPO_ROOT
-        )
-        stat_line = stat_result.stdout.strip()
+        stat_line = git_exact('diff', '--numstat', f'{shas[i-1]}..{sha}', '--', rel).strip()
         added, deleted = 0, 0
         if stat_line:
             parts = stat_line.split('\t')
@@ -265,11 +258,8 @@ def derive_version_from_history(filepath):
         subject = msg_result.stdout.strip().lower()
 
         # Get the file size at the previous commit for percentage calculation
-        size_result = subprocess.run(
-            ['git', 'show', f'{shas[i-1]}:{rel}'],
-            capture_output=True, text=True, cwd=REPO_ROOT
-        )
-        prev_lines = len(size_result.stdout.split('\n')) if size_result.stdout else 1
+        prev = git_exact('show', f'{shas[i-1]}:{rel}')
+        prev_lines = len(prev.split('\n')) if prev else 1
 
         change_ratio = total_changed / max(prev_lines, 1)
 
@@ -445,6 +435,12 @@ def build_content(content, agent, old, new):
 # File processing
 # ---------------------------------------------------------------------------
 
+def read_text(filepath):
+    """A file's text as written (line endings kept), or None when it is not UTF-8 and so cannot be an agent."""
+    with open(filepath, 'rb') as f:
+        return review.decode(f.read())
+
+
 def process_file(filepath, incremental_since=None):
     """Add or update metadata on a single agent file. Returns True when it rewrote the file.
 
@@ -452,10 +448,8 @@ def process_file(filepath, incremental_since=None):
     since that commit (skips full author/contributor rescan).
     Raises review.FrontmatterError for frontmatter it will not rewrite.
     """
-    with open(filepath, 'r', encoding='utf-8', newline='') as f:
-        content = f.read()
-
-    parsed = parse_front_matter(content)
+    content = read_text(filepath)
+    parsed = parse_front_matter(content) if content is not None else None
     if parsed is None:
         print(f"  SKIP (not an agent definition): {os.path.relpath(filepath, REPO_ROOT)}")
         return False
@@ -519,8 +513,8 @@ def uncommitted(files):
     head, pending = committed_regular_md(), []
     for filepath in files:
         rel = os.path.relpath(filepath, REPO_ROOT)
-        with open(filepath, 'r', encoding='utf-8', newline='') as f:
-            here = parse_front_matter(f.read())
+        text = read_text(filepath)
+        here = parse_front_matter(text) if text is not None else None
         text = review.decode(review.blob(head[rel.replace(os.sep, '/')]))
         try:
             there = parse_front_matter(text) if text is not None else None

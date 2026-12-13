@@ -335,6 +335,18 @@ def check_retry():
             (root / "engineering" / name).unlink()
         git("rm", "-q", "--cached", "engineering/sub.md", "engineering/link.md")
         git("commit", "-qnm", "drop them")
+        # a committed Markdown file that is not UTF-8 is not an agent: neither a full nor an incremental scan crashes on it
+        (root / ".metadata-scan-cursor").unlink(missing_ok=True)
+        (root / "engineering" / "notes.md").write_bytes("# notes\n".encode("utf-16"))
+        git("add", "engineering/notes.md")
+        git("commit", "-qnm", "utf-16 notes")
+        full = run()
+        (root / "engineering" / "notes.md").write_bytes("# notes, more\n".encode("utf-16"))
+        git("commit", "-qnam", "more notes")
+        incremental = run()
+        for kind, r in (("full", full), ("incremental", incremental)):
+            if r.returncode != 0:
+                failures.append(f"retry: the {kind} scan stopped on a UTF-16 Markdown file: {r.stdout}{r.stderr}")
         if sys.platform == "darwin":  # a name committed decomposed before precomposition was enabled is found in HEAD
             import unicodedata
             git("config", "core.precomposeUnicode", "false")
@@ -349,6 +361,13 @@ def check_retry():
             spelled = run()
             if spelled.returncode != 0:
                 failures.append(f"retry: a decomposed name with committed metadata stopped the push: {spelled.stderr}")
+            # history under that name is found: a later edit by bob adds him to its contributors
+            (root / nfd).write_text((root / nfd).read_text() + "more\n")
+            subprocess.run(["git", "commit", "-qnam", "bob's edit"], cwd=root, check=True, capture_output=True,
+                           env=dict(env, GIT_AUTHOR_NAME="bob", GIT_AUTHOR_EMAIL="b@example.invalid"))
+            bob = run()
+            if bob.returncode != 1 or '"bob"' not in (root / nfd).read_text():
+                failures.append(f"retry: an edit by bob to a decomposed name did not add him: {bob.stdout}{bob.stderr}")
     return failures
 
 
