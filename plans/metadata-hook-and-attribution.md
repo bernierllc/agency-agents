@@ -19,7 +19,8 @@ who edited what from `git log -- <path>`.
 1. **The hook's metadata commit is not pushed.** `scripts/hooks/pre-push` commits after git has computed the refs to
    push, so the remote gets the commit before it while the hook prints "Push will include it" (reproduced
    2026-12-13). It also exits 0 when `add-metadata.py` fails, commits with `git add $CHANGED` (word splitting), and
-   commits a user's unrelated uncommitted `.md` edits along with the metadata.
+   commits a user's unrelated uncommitted `.md` edits along with the metadata. **Fixed in #20:** the hook no longer
+   stages or commits; it fails the push when the scan fails or changes a file, and lists the changed files.
 2. **The installer copies the hook.** `scripts/install-hooks.sh` writes to `.git/hooks`, so later hook changes need a
    reinstall. It is wrong in linked worktrees and under `core.hooksPath`, and it can overwrite its own source when
    `core.hooksPath=scripts/hooks`.
@@ -29,12 +30,13 @@ who edited what from `git log -- <path>`.
    restoring it bumps the major version.
 4. **The cursor skips edits that cancel out.** Incremental scans diff `cursor..HEAD`, so an edit followed by a revert,
    or a switch to a divergent branch with the same tree, processes nothing and saves the cursor. A saved cursor is
-   not checked to be an ancestor of `HEAD`, and it is saved even when the scan's edits are never committed.
+   not checked to be an ancestor of `HEAD`. (Fixed in #20: the cursor is no longer saved when the scan wrote files,
+   and a cursor commit that git has pruned falls back to a full scan.)
 
 ## Correct fix
 
-- The hook never commits. It runs the scan, and if any file changed it lists them and fails the push. The user
-  commits and pushes again. It checks the index against `HEAD` and the working tree against the index separately,
+- (Done in #20.) The hook never commits. It runs the scan, and if any file changed it lists them and fails the
+  push. The user commits and pushes again. Still to do: it checks the index against `HEAD` and the working tree against the index separately,
   and it scans only when a ref update pushes `HEAD`.
 - Install the hook with `git config core.hooksPath` or a launcher written to `git rev-parse --git-path hooks`, and
   refuse to install when the source and destination are the same file.

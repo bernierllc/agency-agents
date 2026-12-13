@@ -16,18 +16,15 @@ if [ ! -f "$SCRIPT" ]; then
 fi
 
 echo "pre-push: Running incremental metadata scan..."
-python3 "$SCRIPT"
+BEFORE=$(git diff -- '*.md' | git hash-object --stdin)
+python3 "$SCRIPT" || exit 1
 
-# If the script updated any files, stage and commit them
-CHANGED=$(git diff --name-only -- '*.md')
-if [ -n "$CHANGED" ]; then
-    echo "pre-push: Metadata updated in the following files:"
-    echo "$CHANGED"
-    echo ""
-    echo "pre-push: Auto-staging updated agent metadata..."
-    git add $CHANGED
-    git commit -m "chore: update agent metadata (pre-push hook)"
-    echo "pre-push: Metadata commit created. Push will include it."
+# The hook never stages or commits: `git add` would sweep in unrelated unstaged edits to the same files.
+if [ "$BEFORE" != "$(git diff -- '*.md' | git hash-object --stdin)" ]; then
+    echo "pre-push: metadata updated; these files now have unstaged changes:" >&2
+    git diff --name-only -- '*.md' >&2
+    echo "pre-push: review them, commit (the agent-definition-reviewer pre-commit check runs), then push again." >&2
+    exit 1
 fi
 
 exit 0

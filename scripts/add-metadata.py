@@ -352,6 +352,7 @@ def parse_front_matter(content):
         value = agent.data[key]
         if key == 'contributors' and value is None:  # `contributors:` alone, as this script once wrote an empty list
             value = []
+        value = as_written(agent.fields[key], value)
         if key == 'contributors' and isinstance(value, str):
             value = [c.strip() for c in value.split(',') if c.strip()]
         ok = all(isinstance(c, str) for c in value) if key == 'contributors' and isinstance(value, list) else isinstance(value, str)
@@ -361,15 +362,36 @@ def parse_front_matter(content):
     return agent, values
 
 
-def value_end(raw):
-    """Index of the first line after an owned field's value, from YAML's end mark (read with the final newline, as the
-    reviewer reads it). Lines from there on are blank or comments: YAML reads them as no part of the value."""
+def field_node(raw):
+    """The YAML node of a field's value, composed from the field's own lines."""
+    if not raw:  # flow frontmatter (`{name: N, division: D}`): the field shares its line with others
+        raise review.FrontmatterError("a metadata field shares its line with other fields; write each field as `key: value` on its own line")
     if re.match(r'\s*\?(\s|$)', raw[0]):  # an explicit `?` key: its value is not on the key's lines
         raise review.FrontmatterError(f"cannot locate the value of {raw[0].strip()!r} on its own; write it as `key: value`")
     try:
-        node = review.yaml.compose('\n'.join(line.rstrip('\r') for line in raw) + '\n', Loader=review._Loader).value[0][1]
+        return review.yaml.compose('\n'.join(line.rstrip('\r') for line in raw) + '\n', Loader=review._Loader).value[0][1]
     except (review.yaml.YAMLError, AttributeError, IndexError) as exc:
         raise review.FrontmatterError(f"cannot locate the value of {raw[0].strip()!r} on its own; write it as `key: value`") from exc
+
+
+def as_written(raw, value):
+    """A plain number (`author: 00123`, a list item `- 42`) as the text written, so a handle keeps its leading zeroes;
+    anything else as YAML read it."""
+    def text(node, v):
+        number = isinstance(v, (int, float)) and not isinstance(v, bool)
+        return node.value if number and isinstance(node, review.yaml.ScalarNode) else v
+    if not isinstance(value, (int, float, list)) or isinstance(value, bool):
+        return value
+    node = field_node(raw)
+    if isinstance(value, list):
+        return [text(n, v) for n, v in zip(node.value, value)] if isinstance(node, review.yaml.SequenceNode) else value
+    return text(node, value)
+
+
+def value_end(raw):
+    """Index of the first line after an owned field's value, from YAML's end mark (read with the final newline, as the
+    reviewer reads it). Lines from there on are blank or comments: YAML reads them as no part of the value."""
+    node = field_node(raw)
     while isinstance(node, (review.yaml.SequenceNode, review.yaml.MappingNode)) and not node.flow_style and node.value:
         node = node.value[-1][1] if isinstance(node, review.yaml.MappingNode) else node.value[-1]
     return node.end_mark.line + (1 if node.end_mark.column else 0)
@@ -509,6 +531,10 @@ def main():
 
     head_sha = get_head_sha()
     cursor_sha = read_cursor()
+    if cursor_sha and subprocess.run(['git', 'cat-file', '-e', cursor_sha + '^{commit}'], cwd=REPO_ROOT,
+                                     capture_output=True).returncode != 0:
+        print(f"Cursor commit {cursor_sha[:12]} is no longer in this repository (pruned?) — running full scan...")
+        cursor_sha = None
 
     if full_mode or not cursor_sha:
         if full_mode:
@@ -529,8 +555,12 @@ def main():
         print("\nadd-metadata: frontmatter this script will not rewrite (cursor not advanced):\n  " + "\n  ".join(errors),
               file=sys.stderr)
         sys.exit(1)
-    write_cursor(head_sha)
     print(f"\nDone! Updated {count}/{len(files)} agent files.")
+    if count:
+        # not committed yet: the next run scans the same range again (the rewrite is idempotent)
+        print("Cursor not advanced: commit the updated files, then run again.")
+        return
+    write_cursor(head_sha)
     print(f"Cursor saved: {head_sha[:12]}")
 
 

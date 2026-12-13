@@ -6,8 +6,12 @@ add-metadata.py reformatted a field it does not own, every pre-push metadata com
 `changed`. This rewrites every agent definition in the repo (in memory) the way process_file does, including
 changes to every owned field, and asserts the hash is unchanged.
 """
+import contextlib
 import importlib.util
+import io
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -182,6 +186,25 @@ def check_cases():
             failures.append("case reserved strings: read back changed")
     except review.FrontmatterError as exc:
         failures.append(f"case reserved strings: {exc}")
+    # a plain number is the text as written: a digits-only handle keeps its leading zeroes, a short version its form
+    text = "---\n" + base + "author: 00123\ncontributors:\n  - 42\nversion: 1.0\ndivision: stale\n---\nbody\n"
+    try:
+        want = dict(author="00123", contributors=["42"], version="1.0", division="stale")
+        if owned_values(text) != want:
+            failures.append(f"case numeric handle: read as {owned_values(text)}")
+        out = rewrite(text, dict(division="engineering"))
+        if "author: 00123\ncontributors:\n  - 42\nversion: 1.0\ndivision: engineering\n" not in out:
+            failures.append(f"case numeric handle: rewritten as {out!r}")
+    except review.FrontmatterError as exc:
+        failures.append(f"case numeric handle: {exc}")
+    # flow frontmatter shares one line among its fields: refused with a FrontmatterError, never an IndexError
+    try:
+        rewrite("---\n{name: N, division: stale, description: D}\n---\nbody\n", dict(division="engineering"))
+        failures.append("case flow frontmatter: rewritten")
+    except review.FrontmatterError:
+        pass
+    except Exception as exc:  # noqa: BLE001 - the failure under test is a non-FrontmatterError escaping
+        failures.append(f"case flow frontmatter: {type(exc).__name__}: {exc}")
     # frontmatter the reviewer refuses (anchors could tie an owned value to another field) is never rewritten
     for label, text in {"anchor on an owned value used elsewhere": "---\n" + base + "source: &s here\ntools: *s\n---\n"}.items():
         try:
@@ -189,6 +212,31 @@ def check_cases():
             failures.append(f"case {label}: rewritten")
         except review.FrontmatterError:
             pass
+    return failures
+
+
+def check_cursor():
+    """A cursor naming a commit git no longer has runs a full scan, and a scan that writes files keeps the cursor."""
+    failures, gone = [], "0" * 40
+    saved = meta.CURSOR_FILE, meta.get_all_agent_files, meta.process_all, sys.argv
+    with tempfile.TemporaryDirectory() as tmp:
+        cursor = Path(tmp) / "cursor"
+        meta.CURSOR_FILE, meta.get_all_agent_files, sys.argv = str(cursor), lambda: [], ["add-metadata.py"]
+        try:
+            cursor.write_text(gone + "\n")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                meta.main()
+            if "running full scan" not in out.getvalue() or cursor.read_text().strip() != meta.get_head_sha():
+                failures.append(f"pruned cursor: {out.getvalue()!r}, cursor {cursor.read_text().strip()}")
+            cursor.write_text(gone + "\n")
+            meta.process_all = lambda files, mode_of: (1, [])
+            with contextlib.redirect_stdout(io.StringIO()):
+                meta.main()
+            if cursor.read_text().strip() != gone:
+                failures.append("a scan that wrote files advanced the cursor")
+        finally:
+            meta.CURSOR_FILE, meta.get_all_agent_files, meta.process_all, sys.argv = saved
     return failures
 
 
@@ -214,6 +262,7 @@ def main():
     if review_hash(rewrite(fixture), "fixture") != review_hash(fixture, "fixture"):
         failures.append("fixture")
     failures += check_cases()
+    failures += check_cursor()
     for rel, want in {"engineering/engineering-x.md": True, "engineering/.private/x.md": False, ".claude/x.md": False,
                       "examples/x.md": False, "engineering/example-skill/SKILL.md": False}.items():
         if meta.is_agent_file(str(ROOT / rel)) != want:

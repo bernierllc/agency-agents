@@ -18,7 +18,9 @@ import hashlib
 import json
 import os
 import re
+import functools
 import subprocess
+import unicodedata
 import sys
 from pathlib import Path
 from typing import NamedTuple
@@ -54,6 +56,12 @@ class Agent(NamedTuple):
 
 class _Loader(yaml.SafeLoader):
     """SafeLoader that rejects repeated keys (YAML forbids them; PyYAML would keep the last one silently)."""
+
+
+_Loader.yaml_implicit_resolvers = {
+    first: [(tag, rx) for tag, rx in resolvers if tag != "tag:yaml.org,2002:bool"]
+    for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()}
+_Loader.add_implicit_resolver("tag:yaml.org,2002:bool", re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"), list("tTfF"))
 
 
 def _mapping(loader, node, deep=False):
@@ -285,9 +293,19 @@ def repo_root():
     return Path(GIT_CWD)
 
 
+@functools.cache
+def precomposed():
+    r = subprocess.run(["git", "config", "--type=bool", "core.precomposeUnicode"], capture_output=True, cwd=GIT_CWD)
+    return GIT_CWD is not None and r.stdout.strip() == b"true"
+
+
+def git_spelling(rel):
+    return unicodedata.normalize("NFC", rel) if precomposed() else rel
+
+
 def blob(rev, path):
     """The entry's bytes at `rev` ("" is the index), or None when it is not there (a symlink's bytes are its target)."""
-    r = subprocess.run(["git", "show", f"{rev}:{path}"], capture_output=True, cwd=GIT_CWD)
+    r = subprocess.run(["git", "show", f":0:{path}" if rev == "" else f"{rev}:{path}"], capture_output=True, cwd=GIT_CWD)
     return r.stdout if r.returncode == 0 else None
 
 
@@ -338,15 +356,21 @@ def repo_path(given, base):
     else:
         die(f"{given} is outside {base}; name files inside the repository")
     # on a case-insensitive disk `.GEMINI` opens `.gemini`: the rules must see the name the disk has
-    cur = base
-    for part in rel.parts:
-        if cur.is_symlink() or not cur.is_dir() or part in os.listdir(cur):
-            cur = cur / part
-            continue
-        if os.path.lexists(cur / part):
-            die(f"{given}: {part} is spelled differently on disk; use its exact name")
-        break
-    return rel.as_posix() if rel.parts else "."
+    cur, spelled = base, []
+    for i, part in enumerate(rel.parts):
+        names = [] if cur.is_symlink() or not cur.is_dir() else os.listdir(cur)
+        if names and part not in names:
+            disk = [n for n in names if git_spelling(n) == git_spelling(part)] if precomposed() else []
+            if len(disk) == 1:  # git lists this name composed; the disk keeps it as created
+                part = disk[0]
+            elif os.path.lexists(cur / part):
+                die(f"{given}: {part} is spelled differently on disk; use its exact name")
+            else:
+                spelled += rel.parts[i:]
+                break
+        spelled.append(part)
+        cur = cur / part
+    return Path(*spelled).as_posix() if spelled else "."
 
 
 def linked(rel, base, upto=None):
@@ -428,7 +452,7 @@ def select(paths, all_files, root, base):
     def below_ignored_link(rel):
         parts = Path(rel).parts
         link = next((i for i in range(1, len(parts)) if os.path.islink(base.joinpath(*parts[:i]))), None)
-        return root and link is not None and Path(*parts[:link]).as_posix() not in git_md(spec(Path(*parts[:link]).as_posix()))
+        return root and link is not None and git_spelling(Path(*parts[:link]).as_posix()) not in git_md(spec(Path(*parts[:link]).as_posix()))
 
     rels = [r for r in (git_md("*.md") if root else walk_md(os.getcwd(), base)) if not below_ignored_link(r)] if all_files else []
     for given in paths:
@@ -443,7 +467,7 @@ def select(paths, all_files, root, base):
             rels += [q for q in git_md(spec(rel)) if q.endswith(".md") and not below_ignored_link(q)] if root else walk_md(p, base)
         elif not os.path.lexists(p):
             die(f"no such file or directory: {given}")
-        elif root and rel not in git_md(spec(rel)):  # exact: a pathspec also lists what is tracked below a link
+        elif root and git_spelling(rel) not in git_md(spec(rel)):  # exact: a pathspec also lists what is tracked below a link
             print(f"agent-definition-reviewer: skipped {given}: git-ignored", file=sys.stderr)
         else:
             rels.append(rel)
