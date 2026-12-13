@@ -304,15 +304,25 @@ def in_gemini(rel):
     return ".gemini" in Path(rel).parts
 
 
-def repo_rel(path, base):
-    """The path as given, relative to base, without following any link (so ignore and scope rules see the link)."""
-    return Path(os.path.relpath(os.path.abspath(path), base)).as_posix()
-
-
-def link_on_path(rel, base):
-    """True when the file, or a directory on its path below base, is a symlink."""
-    parts = Path(rel).parts
-    return any((base / Path(*parts[:i])).is_symlink() for i in range(1, len(parts) + 1))
+def checked_path(path, base):
+    """(path relative to base, linked) for a path as typed. Each component is checked before the next one is applied,
+    so a link at or below base is caught even when a later `..` would cancel it out (`alias/../x.md`). Links above
+    base (a `/tmp` link) are resolved. A linked path stays as typed, so ignore and scope rules see the link."""
+    base = Path(os.path.realpath(base))
+    p = Path(path)
+    cur, linked = (Path(p.anchor) if p.is_absolute() else Path(os.path.realpath(Path.cwd()))), False
+    for part in p.parts[1:] if p.is_absolute() else p.parts:
+        if part == ".":
+            continue
+        if part == "..":
+            cur = cur.parent  # until a link is found, cur is already resolved
+            continue
+        cur = cur / part
+        if not linked:
+            parent = Path(os.path.realpath(cur.parent))  # resolves only links above base: the rest were checked
+            cur = parent / part
+            linked = (parent == base or base in parent.parents) and cur.is_symlink()
+    return Path(os.path.relpath(cur, base)).as_posix(), linked
 
 
 def merge_heads():
@@ -356,7 +366,7 @@ def ls_md(*pathspecs):
 
 
 def tree_files(paths, all_files, root):
-    found = []
+    base, found = root or Path.cwd(), []
     if all_files:
         found = ls_md("*.md") if root else sorted(Path(".").rglob("*.md"))
     for p in map(Path, paths):
@@ -369,7 +379,8 @@ def tree_files(paths, all_files, root):
         else:
             die(f"no such file or directory: {p}")
     # a tracked file deleted in the working tree is still listed by ls-files: there is nothing to check
-    return [(str(p), LINK if p.is_symlink() else p.read_bytes(), []) for p in found if p.is_file() or p.is_symlink()]
+    # a link, or a file through a linked directory, is never opened: malformed whatever it points at
+    return [(str(p), LINK if checked_path(p, base)[1] else p.read_bytes(), []) for p in found if p.is_symlink() or p.is_file()]
 
 
 def parse_ignores(text):
@@ -408,10 +419,7 @@ def cmd_check(args):
     for path, text, priors in files:
         rel = path
         if not diff_mode:
-            base = root or Path.cwd()
-            rel = repo_rel(path, base)
-            if link_on_path(rel, base):
-                text = LINK
+            rel = checked_path(path, root or Path.cwd())[0]  # tree_files already read a link as LINK
         if Path(path).name == "SKILL.md" or ignored(rel, patterns):
             continue
         if in_gemini(rel):
@@ -490,22 +498,23 @@ def cmd_stamp(args):
         print(f"agent-definition-reviewer: the guidance cache was last checked {cache['age_days']} days ago; refresh it before stamping (SKILL.md, Refresh).", file=sys.stderr)
         return 1
     value = stamp_value(cache)
-    for p in map(Path, args.paths):
+    base = Path(os.path.realpath(repo_root() or Path.cwd()))
+    for given in args.paths:
+        rel, linked = checked_path(given, base)
+        if linked:
+            die(f"{given} is a symlink or inside a symlinked directory; stamp the file itself")
+        p = base / rel  # the checked path, with no `..` left to resolve, is the one read and written
         if not p.is_file():
-            die(f"no such file: {p}")
-        base = repo_root() or Path.cwd()
-        rel = repo_rel(p, base)
-        if link_on_path(rel, base):
-            die(f"{p} is a symlink or inside a symlinked directory; stamp the file itself")
+            die(f"no such file: {given}")
         if in_gemini(rel):
-            die(f"{p}: Gemini CLI rejects frontmatter keys it does not know, so it cannot carry a stamp")
+            die(f"{given}: Gemini CLI rejects frontmatter keys it does not know, so it cannot carry a stamp")
         raw = p.read_bytes().decode("utf-8")  # bytes, so CRLF is not translated on the way in or out
         try:
-            agent = read_agent(raw, str(p))
+            agent = read_agent(raw, given)
         except FrontmatterError as exc:
             die(str(exc))
         if agent is None:
-            die(f"{p} is not an agent definition (needs frontmatter with name and description)")
+            die(f"{given} is not an agent definition (needs frontmatter with name and description)")
         digest = content_hash(agent)
         stamped = set_stamp(raw, agent, value, digest)
         after = read_agent_or_none(stamped)
@@ -514,10 +523,10 @@ def cmd_stamp(args):
         if (not after or content_hash(after) != digest or after.data.get("reviewed_against") != value
                 or after.data.get("reviewed_hash") != digest
                 or {k: v for k, v in after.data.items() if k not in STAMP_KEYS} != unstamped):
-            die(f"{p}: stamping would change more than the stamp (a stamp value on several lines, a flow "
+            die(f"{given}: stamping would change more than the stamp (a stamp value on several lines, a flow "
                 f"mapping, a key spelled twice, or a YAML document end `...`); fix the frontmatter by hand, then stamp")
         p.write_bytes(stamped.encode("utf-8"))
-        print(f"stamped    {p} ({value}, {digest})")
+        print(f"stamped    {given} ({value}, {digest})")
     return 0
 
 
