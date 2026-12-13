@@ -148,12 +148,22 @@ def is_agent_file(filepath):
     fname = os.path.basename(filepath)
     if fname in SKIP_FILES:
         return False
-    top_dir = rel.split(os.sep)[0]
-    return top_dir not in SKIP_DIRS and not top_dir.startswith('.')
+    parts = rel.split(os.sep)
+    return (parts[0] not in SKIP_DIRS and not any(p.startswith('.') for p in parts[:-1])
+            and not review.ignored('/'.join(parts), review_ignores()))
+
+
+def review_ignores():
+    """The agent-definition-reviewer's ignore globs: a path it does not treat as an agent is not one here either."""
+    path = os.path.join(REPO_ROOT, review.IGNORE_FILE)
+    if not os.path.isfile(path):
+        return []
+    with open(path, encoding='utf-8') as f:
+        return review.parse_ignores(f.read())
 
 
 def get_all_agent_files():
-    """Every tracked agent .md file (is_agent_file skips docs and dot-directories)."""
+    """Every tracked agent .md file (is_agent_file skips docs, dot-directories and reviewer-ignored paths)."""
     return agent_files(tracked_regular_md())
 
 
@@ -351,6 +361,13 @@ def parse_front_matter(content):
     return agent, values
 
 
+def kept_lines(raw):
+    """The full-line comments and blank lines among an owned field's lines: YAML reads them as no part of the value,
+    so a rewrite keeps them (after the new value, in order) instead of deleting a comment that introduces the next
+    field."""
+    return [line for line in raw[1:] if not line.strip() or line.lstrip().startswith('#')]
+
+
 def owned_lines(key, value, eol):
     if key == 'contributors':
         return [f'{key}:{eol}'] + [f'  - {yaml_scalar(c, plain=False)}{eol}' for c in value]  # quoted, as the repo writes them
@@ -367,7 +384,7 @@ def build_content(content, agent, old, new):
     end = 1 + sum(len(raw) for raw in fields.values())  # index of the closing `---`
     frontmatter = []
     for key, raw in fields.items():
-        frontmatter += owned_lines(key, new[key], eol) if key in new and new[key] != old.get(key) else raw
+        frontmatter += owned_lines(key, new[key], eol) + kept_lines(raw) if key in new and new[key] != old.get(key) else raw
     for key in OWNED_FIELDS:
         if key in new and key not in fields:
             frontmatter += owned_lines(key, new[key], eol)

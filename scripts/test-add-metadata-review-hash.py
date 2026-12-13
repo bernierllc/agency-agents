@@ -7,7 +7,6 @@ add-metadata.py reformatted a field it does not own, every pre-push metadata com
 changes to every owned field, and asserts the hash is unchanged.
 """
 import importlib.util
-import subprocess
 import sys
 from pathlib import Path
 
@@ -61,6 +60,8 @@ def check_cases():
         "comments on owned values": "---\n" + base + "version: 1.0.0 # bootstrap\ncontributors:\n  - helper # previous\n"
                                     "---\nbody\n",
         "body without a blank line": "---\n" + base + "---\nbody\n",
+        "comment introducing the next field": "---\n" + base + "division: x\n\n# tools the agent may use\ntools: Read\n"
+                                              "---\nbody\n",
         # YAML locates keys, so the quoted line is part of the description and a real `version` key is added
         "owned key line inside a quoted description": "---\nname: N\ndescription: \"D\nversion: 1.0.0\nzz: y\"\n---\n",
     }
@@ -71,7 +72,7 @@ def check_cases():
         if owned_values(out) != {**owned_values(text), **NEW_VALUES}:
             failures.append(f"case {label}: owned values read back as {owned_values(out)}")
         kept = [line for line in text.split("\n") if not line.lstrip("'\"").startswith(meta.OWNED_FIELDS)
-                and not line.startswith("  - ")]
+                and not line.startswith("  - ")]  # comment and blank lines included: they are never owned
         if [line for line in out.split("\n") if line in kept] != kept:
             failures.append(f"case {label}: a line it does not own changed")
     if owned_values(cases["comments on owned values"]) != {"version": "1.0.0", "contributors": ["helper"]}:
@@ -102,12 +103,10 @@ def check_cases():
 
 
 def main():
-    tracked = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z", "*.md"], capture_output=True, check=True)
     checked, failures = 0, []
-    for rel in (p.decode("utf-8") for p in tracked.stdout.split(b"\0") if p):
-        if not (ROOT / rel).is_file() or (ROOT / rel).is_symlink():
-            continue  # deleted in the working tree, or a link add-metadata.py never opens
-        text = (ROOT / rel).read_text(encoding="utf-8")
+    for path in meta.get_all_agent_files():  # what add-metadata.py --full would rewrite, by its own rules
+        rel = str(Path(path).relative_to(ROOT))
+        text = Path(path).read_text(encoding="utf-8")
         before = review_hash(text, rel)
         if before is None:
             continue
@@ -121,6 +120,17 @@ def main():
     if review_hash(rewrite(fixture), "fixture") != review_hash(fixture, "fixture"):
         failures.append("fixture")
     failures += check_cases()
+    for rel, want in {"engineering/engineering-x.md": True, "engineering/.private/x.md": False, ".claude/x.md": False,
+                      "examples/x.md": False}.items():
+        if meta.is_agent_file(str(ROOT / rel)) != want:
+            failures.append(f"is_agent_file({rel}) is not {want}")
+    ignores = meta.review_ignores
+    meta.review_ignores = lambda: ["docs/*.md"]
+    try:
+        if meta.is_agent_file(str(ROOT / "docs" / "x.md")):
+            failures.append("a path in .agent-review-ignore is treated as an agent")
+    finally:
+        meta.review_ignores = ignores
     if checked < 100:
         failures.append(f"only {checked} agent definitions found; expected the repo's agents")
     if failures:
