@@ -126,6 +126,32 @@ def check_cases():
             failures.append(f"case {label}: rewritten as {out!r} instead of refused")
         except review.FrontmatterError:
             pass
+    # a comment line after a block list (before the next key, or last) is kept, not part of the value
+    for label, after in {"before the next key": "# tools the agent may use\ntools: Read\n", "last": "# end\n"}.items():
+        text = "---\n" + base + "contributors:\n  - helper\n" + after + "---\nbody\n"
+        try:
+            out = rewrite(text, dict(contributors=["helper", "z"]))
+            if 'contributors:\n  - "helper"\n  - "z"\n' + after not in out:
+                failures.append(f"case comment after a block list {label}: rewritten as {out!r}")
+        except review.FrontmatterError as exc:
+            failures.append(f"case comment after a block list {label}: {exc}")
+    # a name with `#` is written so that a later rewrite of it is not refused
+    text = "---\n" + base + "---\nbody\n"
+    try:
+        once = rewrite(text, dict(contributors=["Jane # Smith"], author="a#b"))
+        twice = rewrite(once, dict(contributors=["z"]))
+        if owned_values(twice)["contributors"] != ["Jane # Smith", "z"] or owned_values(twice)["author"] != "a#b":
+            failures.append(f"case # in a name: read back as {owned_values(twice)}")
+    except review.FrontmatterError as exc:
+        failures.append(f"case # in a name: {exc}")
+    # an explicit `?` key is refused with a FrontmatterError, never a raw YAML error
+    try:
+        rewrite("---\n" + base + "?\n  division\n: stale\n---\nbody\n", dict(division="engineering"))
+        failures.append("case explicit key: rewritten")
+    except review.FrontmatterError:
+        pass
+    except Exception as exc:  # noqa: BLE001 - the failure under test is a non-FrontmatterError escaping
+        failures.append(f"case explicit key: {type(exc).__name__}: {exc}")
     # an unchanged field with a comment is left alone
     text = "---\n" + base + "division: x # why\nversion: 1.0.0\n---\nbody\n"
     if "division: x # why" not in rewrite(text, dict(division="x", version="2.0.0")).split("\n"):

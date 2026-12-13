@@ -155,11 +155,7 @@ def is_agent_file(filepath):
 
 def review_ignores():
     """The agent-definition-reviewer's ignore globs: a path it does not treat as an agent is not one here either."""
-    path = os.path.join(REPO_ROOT, review.IGNORE_FILE)
-    if not os.path.isfile(path):
-        return []
-    with open(path, encoding='utf-8') as f:
-        return review.parse_ignores(f.read())
+    return review.working_rules(review.Path(REPO_ROOT))
 
 
 def get_all_agent_files():
@@ -332,8 +328,10 @@ OWNED_FIELDS = ('version', 'author', 'contributors', 'source', 'division')
 def yaml_scalar(text, plain=True):
     """Write text as a one-line YAML scalar that reads back as this string; PyYAML picks the style (plain only when
     unambiguous). plain=False always quotes."""
-    out = review.yaml.safe_dump(text, default_style=None if plain else '"', width=float('inf'), allow_unicode=True)
+    style = '"' if '#' in text or not plain else None
+    out = review.yaml.safe_dump(text, default_style=style, width=float('inf'), allow_unicode=True)
     out = out[:-len('\n...\n')] if out.endswith('\n...\n') else out[:-1]
+    out = out.replace('#', '\\x23')  # only ever inside double quotes, where it is an escape
     if '\n' in out or re.search(r'[\x00-\x1f\x7f]', text):
         raise review.FrontmatterError(f"cannot write {text!r} as a one-line frontmatter value")
     return out
@@ -364,7 +362,12 @@ def parse_front_matter(content):
 def value_end(raw):
     """Index of the first line after an owned field's value, from YAML's end mark (read with the final newline, as the
     reviewer reads it). Lines from there on are blank or comments: YAML reads them as no part of the value."""
-    node = review.yaml.compose('\n'.join(line.rstrip('\r') for line in raw) + '\n', Loader=review._Loader).value[0][1]
+    try:
+        node = review.yaml.compose('\n'.join(line.rstrip('\r') for line in raw) + '\n', Loader=review._Loader).value[0][1]
+    except (review.yaml.YAMLError, AttributeError, IndexError) as exc:
+        raise review.FrontmatterError(f"cannot locate the value of {raw[0].strip()!r} on its own; write it as `key: value`") from exc
+    while isinstance(node, (review.yaml.SequenceNode, review.yaml.MappingNode)) and not node.flow_style and node.value:
+        node = node.value[-1][1] if isinstance(node, review.yaml.MappingNode) else node.value[-1]
     return node.end_mark.line + (1 if node.end_mark.column else 0)
 
 

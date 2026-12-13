@@ -146,6 +146,8 @@ def parse_fields(fm_lines):
     Where each key starts comes from the YAML parser, so text inside a value can never pass for a key."""
     fields, start = {PREAMBLE: None}, []
     for k in top_keys(fm_lines):
+        if k.value in fields:
+            raise FrontmatterError(f"two top-level keys are written {k.value!r}; give each key a distinct name")
         fields[k.value] = None
         start.append(k.start_mark.line)
     start.append(len(fm_lines))
@@ -272,7 +274,7 @@ def git_ok(*args):
 
 def repo_root():
     r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
-    return Path(r.stdout.strip()) if r.returncode == 0 else None
+    return Path(r.stdout.removesuffix("\n")) if r.returncode == 0 else None
 
 
 def blob(rev, path):
@@ -346,7 +348,7 @@ def linked(rel, base, upto=None):
 
 
 def merge_heads():
-    f = Path(git("rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD").strip())
+    f = Path(git("rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD").removesuffix("\n"))
     return f.read_text().split() if f.is_file() else []
 
 
@@ -366,13 +368,8 @@ def diffed_files(diff_args, rev, base, parents=()):
             i += 2
         if new.endswith(".md"):
             entries.append((new, old, status[0] == "A"))
-    def rules_at(r):
-        mode = modes(r).get(IGNORE_FILE)
-        if mode is not None and mode not in REGULAR:
-            die(f"{IGNORE_FILE} must be a regular file (it is not at {r or 'the index'})")
-        return parse_ignores(decode(blob(r, IGNORE_FILE)))
-    base_rules, parent_rules = (rules_at(base) if base else []), [rules_at(p) for p in parents]
-    rules, here = rules_at(rev), modes(rev)
+    base_rules, parent_rules = (ignore_rules(base) if base else []), [ignore_rules(p) for p in parents]
+    rules, here = ignore_rules(rev), modes(rev)
     base_modes, parent_modes = (modes(base) if base else {}), [modes(p) for p in parents]
 
     def prior(r, mode_of, r_rules, path):
@@ -409,20 +406,25 @@ def git_md(*pathspecs):
 def walk_md(top, base):
     """Outside git: .md files below top, relative to base. Linked directories are never entered."""
     return sorted(os.path.relpath(os.path.join(d, f), base).replace(os.sep, "/")
-                  for d, _, files in os.walk(top) for f in files if f.endswith(".md"))
+                  for d, dirs, files in os.walk(top)
+                  for f in files + [x for x in dirs if os.path.islink(os.path.join(d, x))] if f.endswith(".md"))
 
 
 def select(paths, all_files, root, base):
     """Base-relative paths for --all and each named path, in order. A named path below a linked directory, or a named
     linked directory, is returned as is (classified as a link, never listed or opened); a named file git ignores is
     skipped, as --all skips it."""
-    rels = (git_md("*.md") if root else walk_md(os.getcwd(), base)) if all_files else []
+    def below_ignored_link(rel):
+        parts = Path(rel).parts
+        link = next((i for i in range(1, len(parts)) if os.path.islink(base.joinpath(*parts[:i]))), None)
+        return root and link is not None and Path(*parts[:link]).as_posix() not in git_md(spec(Path(*parts[:link]).as_posix()))
+
+    rels = [r for r in (git_md("*.md") if root else walk_md(os.getcwd(), base)) if not below_ignored_link(r)] if all_files else []
     for given in paths:
         rel = repo_path(given, base)
         p = base / rel
-        link = next((i for i in range(1, len(Path(rel).parts)) if os.path.islink(base.joinpath(*Path(rel).parts[:i]))), None)
-        if link is not None:  # below a link: git cannot list it, and it is never opened; git can list the link
-            if root and not git_md(spec(Path(*Path(rel).parts[:link]).as_posix())):
+        if linked(rel, base, -1):  # below a link: git cannot list it, and it is never opened; git can list the link
+            if below_ignored_link(rel):
                 print(f"agent-definition-reviewer: skipped {given}: git-ignored", file=sys.stderr)
             else:
                 rels.append(rel)
@@ -454,6 +456,15 @@ def skipped(rel, patterns):
     return Path(rel).name == "SKILL.md" or ignored(rel, patterns)
 
 
+def ignore_rules(rev):
+    """The ignore patterns at `rev` ("" is the index). Dies unless the entry there is absent or a regular file."""
+    entries = modes(rev)
+    mode = entries.get(IGNORE_FILE)
+    if (mode is not None and mode not in REGULAR) or any(p.startswith(IGNORE_FILE + "/") for p in entries):
+        die(f"{IGNORE_FILE} must be a regular file (it is not at {rev or 'the index'})")
+    return parse_ignores(decode(blob(rev, IGNORE_FILE)))
+
+
 def parse_ignores(text):
     return [l.strip() for l in (text or "").splitlines() if l.strip() and not l.lstrip().startswith("#")]
 
@@ -479,14 +490,14 @@ def cmd_check(args):
         die("--staged and --since check what changed; they take no PATH or --all")
     if args.staged:
         # The ignore list and the files are read from the index: what the commit will contain.
-        patterns = parse_ignores(decode(blob("", IGNORE_FILE)))  # the index: what the commit will contain
+        patterns = ignore_rules("")  # the index: what the commit will contain
         has_head = git_ok("rev-parse", "-q", "--verify", "HEAD")
         # During a merge, a file identical to its version in any parent was reviewed (or not) there; a
         # conflict resolution matches no parent and is checked.
         files = diffed_files(["--cached", *(["HEAD"] if has_head else [])], "", "HEAD" if has_head else None,
                              merge_heads())
     elif args.since:
-        patterns = parse_ignores(decode(blob("HEAD", IGNORE_FILE)))
+        patterns = ignore_rules("HEAD")
         base = git("merge-base", args.since, "HEAD").strip()
         files = diffed_files([base, "HEAD"], "HEAD", base)
     elif args.paths or args.all:
@@ -577,13 +588,13 @@ def set_stamp(raw, agent, value, digest):
 
 def cmd_stamp(args):
     cache = load_cache()
+    root = repo_root()
+    base = Path(os.path.realpath(root or os.getcwd()))
+    patterns = working_rules(base)  # a bad ignore file is a usage error, before the cache says anything
     if cache["stale"]:
         print(f"agent-definition-reviewer: the guidance cache was last checked {cache['age_days']} days ago; refresh it before stamping (SKILL.md, Refresh).", file=sys.stderr)
         return 1
     value = stamp_value(cache)
-    root = repo_root()
-    base = Path(os.path.realpath(root or os.getcwd()))
-    patterns = working_rules(base)
     for given in args.paths:
         rel = repo_path(given, base)
         p = base / rel  # always the path the rules were applied to: nothing left for the OS to resolve
