@@ -304,10 +304,18 @@ def in_gemini(rel):
     return ".gemini" in Path(rel).parts
 
 
+def excluded(rel, patterns):
+    """True when a repo-relative path is never an agent definition here (SKILL.md, .agent-review-ignore, .gemini):
+    one rule for paths named on the command line, found by a scan, and the old side of a rename."""
+    return Path(rel).name == "SKILL.md" or ignored(rel, patterns) or in_gemini(rel)
+
+
 def checked_path(path, base):
     """(path relative to base, linked) for a path as typed. Each component is checked before the next one is applied,
     so a link at or below base is caught even when a later `..` would cancel it out (`alias/../x.md`). Links above
-    base (a `/tmp` link) are resolved. A linked path stays as typed, so ignore and scope rules see the link."""
+    base (a `/tmp` link) are resolved. A linked path stays as typed, so ignore and scope rules see the link. Dies
+    when the path is outside base (a link beside the repo is not a way into it) or steps back out of a missing
+    directory (`missing/..`)."""
     base = Path(os.path.realpath(base))
     p = Path(path)
     cur, linked = (Path(p.anchor) if p.is_absolute() else Path(os.path.realpath(Path.cwd()))), False
@@ -315,6 +323,8 @@ def checked_path(path, base):
         if part == ".":
             continue
         if part == "..":
+            if not cur.is_dir():
+                die(f"no such directory: {cur} (in {path})")
             cur = cur.parent  # until a link is found, cur is already resolved
             continue
         cur = cur / part
@@ -322,7 +332,10 @@ def checked_path(path, base):
             parent = Path(os.path.realpath(cur.parent))  # resolves only links above base: the rest were checked
             cur = parent / part
             linked = (parent == base or base in parent.parents) and cur.is_symlink()
-    return Path(os.path.relpath(cur, base)).as_posix(), linked
+    rel = Path(os.path.relpath(cur, base)).as_posix()
+    if rel == ".." or rel.startswith("../"):
+        die(f"{path} is outside {base}; name files inside the repository")
+    return rel, linked
 
 
 def merge_heads():
@@ -330,10 +343,10 @@ def merge_heads():
     return f.read_text().split() if f.is_file() else []
 
 
-def diffed_files(diff_args, rev, base, parents=()):
+def diffed_files(diff_args, rev, base, patterns, parents=()):
     """(path, bytes at rev or LINK for a symlink, [prior texts]) for each .md file whose content changed in
-    `git diff diff_args`: added, copied, modified or renamed. Priors are the file at base (None when added or there is
-    no base) and in each extra merge parent."""
+    `git diff diff_args`: added, copied, modified or renamed. Priors are the file at base (None when added, there is
+    no base, or the old path is excluded) and in each extra merge parent."""
     links = symlinks(rev)
     # T: a symlink or submodule replaced by a regular file (or back) is a content change too
     toks = git("diff", "--name-status", "-M", "-z", "--diff-filter=ACMRT", *diff_args).split("\0")
@@ -352,8 +365,8 @@ def diffed_files(diff_args, rev, base, parents=()):
         text = LINK if new in links else blob(rev, new)
         if text is None:
             die(f"cannot read {new} at {rev or 'the index'}")
-        # a link's bytes are its target: not an agent; nor is a Gemini definition, which is never reviewed
-        priors = [None if added or base is None or in_gemini(old) else decode(blob(base, old))]
+        # an excluded old path (SKILL.md, ignored, .gemini) was never checked as an agent: moved out, it is new
+        priors = [None if added or base is None or excluded(old, patterns) else decode(blob(base, old))]
         priors += [decode(blob(p, new)) for p in parents]
         out.append((new, text, priors))
     return out
@@ -366,21 +379,25 @@ def ls_md(*pathspecs):
 
 
 def tree_files(paths, all_files, root):
-    base, found = root or Path.cwd(), []
+    """(path, bytes or LINK, []) for --all and each named path. Every path is classified before it is opened: a
+    link, or anything reached through a linked directory (a named directory included), is LINK and never read."""
+    base, found, out = root or Path.cwd(), [], []
     if all_files:
         found = ls_md("*.md") if root else sorted(Path(".").rglob("*.md"))
     for p in map(Path, paths):
-        if p.is_dir():
+        if checked_path(p, base)[1]:
+            out.append((str(p), LINK, []))
+        elif p.is_dir():
             # a literal pathspec: a directory named like a glob (`eng[old]`) is still that directory
             found += ([q for q in ls_md(f":(literal){p.as_posix().rstrip('/')}") if q.name.endswith(".md")] if root
                       else sorted(p.rglob("*.md")))
-        elif p.is_file():
-            found.append(p)
-        else:
+        elif not p.is_file():
             die(f"no such file or directory: {p}")
+        elif not (root and git_ok("check-ignore", "-q", "--", str(p))):  # git-ignored, as ls_md skips for --all
+            found.append(p)
     # a tracked file deleted in the working tree is still listed by ls-files: there is nothing to check
-    # a link, or a file through a linked directory, is never opened: malformed whatever it points at
-    return [(str(p), LINK if checked_path(p, base)[1] else p.read_bytes(), []) for p in found if p.is_symlink() or p.is_file()]
+    return out + [(str(p), LINK if checked_path(p, base)[1] else p.read_bytes(), []) for p in found
+                  if p.is_symlink() or p.is_file()]
 
 
 def parse_ignores(text):
@@ -399,22 +416,22 @@ def cmd_check(args):
         die("--staged and --since need a git repository")
     if args.staged:
         # The ignore list and the files are read from the index: what the commit will contain.
+        patterns = parse_ignores(decode(blob("", IGNORE_FILE)))
         has_head = git_ok("rev-parse", "-q", "--verify", "HEAD")
         # During a merge, a file identical to its version in any parent was reviewed (or not) there; a
         # conflict resolution matches no parent and is checked.
-        files = diffed_files(["--cached", *(["HEAD"] if has_head else [])], "", "HEAD" if has_head else None, merge_heads())
-        ignores = decode(blob("", IGNORE_FILE))
+        files = diffed_files(["--cached", *(["HEAD"] if has_head else [])], "", "HEAD" if has_head else None,
+                             patterns, merge_heads())
     elif args.since:
+        patterns = parse_ignores(decode(blob("HEAD", IGNORE_FILE)))
         base = git("merge-base", args.since, "HEAD").strip()
-        files = diffed_files([base, "HEAD"], "HEAD", base)
-        ignores = decode(blob("HEAD", IGNORE_FILE))
+        files = diffed_files([base, "HEAD"], "HEAD", base, patterns)
     elif args.paths or args.all:
-        files = tree_files(args.paths, args.all, root)
         f = (root or Path(".")) / IGNORE_FILE
-        ignores = f.read_text(encoding="utf-8") if f.is_file() else None
+        patterns = parse_ignores(f.read_text(encoding="utf-8") if f.is_file() else None)
+        files = tree_files(args.paths, args.all, root)
     else:
         die("check needs --staged, --since REF, --all or at least one PATH")
-    patterns = parse_ignores(ignores)
     rows = []
     for path, text, priors in files:
         rel = path
