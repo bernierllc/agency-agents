@@ -169,15 +169,15 @@ def tree_path(filepath):
 
 
 def git_exact(*argv):
-    """stdout of a git command naming a scanned file by its exact tree path: git would otherwise precompose a name
-    committed decomposed, or read glob characters in it, and miss its history."""
+    """stdout (bytes) of a git command naming a scanned file by its exact tree path: git would otherwise precompose a
+    name committed decomposed, or read glob characters in it, and miss its history."""
     return subprocess.run(['git', '--literal-pathspecs', '-c', 'core.precomposeUnicode=false', *argv],
-                          capture_output=True, text=True, cwd=REPO_ROOT).stdout
+                          capture_output=True, cwd=REPO_ROOT).stdout
 
 
 def git_log(filepath, *args):
     """`git log <args>` output for one scanned file."""
-    return git_exact('log', *args, '--', tree_path(filepath))
+    return git_exact('log', *args, '--', tree_path(filepath)).decode('utf-8', 'replace')  # git logs in UTF-8
 
 
 def get_original_author(filepath):
@@ -237,7 +237,7 @@ def derive_version_from_history(filepath):
 
     for i, sha in enumerate(shas[1:], 1):
         # Get the diff stat for this commit on this file
-        stat_line = git_exact('diff', '--numstat', f'{shas[i-1]}..{sha}', '--', rel).strip()
+        stat_line = git_exact('diff', '--numstat', f'{shas[i-1]}..{sha}', '--', rel).decode('utf-8', 'replace').strip()
         added, deleted = 0, 0
         if stat_line:
             parts = stat_line.split('\t')
@@ -258,7 +258,9 @@ def derive_version_from_history(filepath):
         subject = msg_result.stdout.strip().lower()
 
         # Get the file size at the previous commit for percentage calculation
-        prev = git_exact('show', f'{shas[i-1]}:{rel}')
+        prev = review.decode(git_exact('show', f'{shas[i-1]}:{rel}'))
+        if prev is None:  # not UTF-8 then (say, a UTF-16 note later made an agent): not a version of an agent
+            continue
         prev_lines = len(prev.split('\n')) if prev else 1
 
         change_ratio = total_changed / max(prev_lines, 1)

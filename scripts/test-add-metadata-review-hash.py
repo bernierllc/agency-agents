@@ -347,6 +347,17 @@ def check_retry():
         for kind, r in (("full", full), ("incremental", incremental)):
             if r.returncode != 0:
                 failures.append(f"retry: the {kind} scan stopped on a UTF-16 Markdown file: {r.stdout}{r.stderr}")
+        # that note made a UTF-8 agent with no version: its UTF-16 history is no version of it, in either scan
+        (root / "engineering" / "notes.md").write_text("---\nname: N\ndescription: D\n---\nbody\n")
+        git("commit", "-qnam", "notes become an agent")
+        for kind in ("incremental", "full"):
+            if kind == "full":
+                git("checkout", "--", "engineering/notes.md")
+                (root / ".metadata-scan-cursor").unlink(missing_ok=True)
+            r = run()
+            if r.returncode != 1 or "Traceback" in r.stderr or "version:" not in (root / "engineering" / "notes.md").read_text():
+                failures.append(f"retry: the {kind} scan of a UTF-16 note made an agent: exit {r.returncode}: {r.stderr}")
+        git("commit", "-qnam", "metadata", "--allow-empty")
         if sys.platform == "darwin":  # a name committed decomposed before precomposition was enabled is found in HEAD
             import unicodedata
             git("config", "core.precomposeUnicode", "false")
@@ -419,8 +430,8 @@ def main():
     checked, refused, failures = 0, 0, []
     for path in meta.get_all_agent_files():  # what add-metadata.py --full would rewrite, by its own rules
         rel = str(Path(path).relative_to(ROOT))
-        text = Path(path).read_text(encoding="utf-8")
-        before = review_hash(text, rel)
+        text = meta.read_text(path)
+        before = review_hash(text, rel) if text is not None else None  # not UTF-8: not an agent
         if before is None:
             continue
         checked += 1
