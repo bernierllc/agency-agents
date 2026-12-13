@@ -34,7 +34,7 @@ def review_hash(text, rel):
     return None if agent is None else review.content_hash(agent)
 
 
-NEW_VALUES = dict(version="9.9.9", author="some one", contributors=["a-handle", 'Example "Q" Writer'],
+NEW_VALUES = dict(version="9.9.9", author="some one", contributors=["a-handle", 'Example "Q" Writer', 'O\'Neil "Q" Both'],
                   source="bernierllc/agency-agents", division="elsewhere")
 
 
@@ -93,9 +93,11 @@ def check_cases():
 
 
 def main():
-    tracked = subprocess.run(["git", "-C", str(ROOT), "ls-files", "*.md"], capture_output=True, text=True, check=True)
+    tracked = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z", "*.md"], capture_output=True, check=True)
     checked, failures = 0, []
-    for rel in tracked.stdout.split():
+    for rel in (p.decode("utf-8") for p in tracked.stdout.split(b"\0") if p):
+        if not (ROOT / rel).is_file() or (ROOT / rel).is_symlink():
+            continue  # deleted in the working tree, or a link add-metadata.py never opens
         text = (ROOT / rel).read_text(encoding="utf-8")
         before = review_hash(text, rel)
         if before is None:

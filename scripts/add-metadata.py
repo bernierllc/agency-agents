@@ -97,38 +97,34 @@ def get_head_sha():
     return result.stdout.strip()
 
 
+def git_paths(*args):
+    """Paths from a git command run with -z: split on NUL only, so spaces and non-ASCII names come through as is."""
+    out = subprocess.run(['git', *args], capture_output=True, cwd=REPO_ROOT, check=True).stdout
+    return [p.decode('utf-8') for p in out.split(b'\0') if p]
+
+
+def tracked_regular_md():
+    """Tracked .md files that are regular files: a symlink is never opened, so a scan cannot rewrite its target."""
+    out = subprocess.run(['git', 'ls-files', '-s', '-z', '--', '*.md'], capture_output=True, cwd=REPO_ROOT, check=True).stdout
+    entries = (e.decode('utf-8').split('\t', 1) for e in out.split(b'\0') if e)
+    return {path for info, path in entries if info.split()[0] in ('100644', '100755')}
+
+
+def agent_files(paths):
+    regular = tracked_regular_md()
+    full = (os.path.join(REPO_ROOT, p) for p in paths if p in regular)
+    # isfile: tracked but deleted in the working tree is skipped; islink: replaced by a link since it was staged
+    return sorted(f for f in full if is_agent_file(f) and os.path.isfile(f) and not os.path.islink(f))
+
+
 def get_changed_agent_files(since_sha):
-    """Get list of agent .md files changed since the given commit."""
-    result = subprocess.run(
-        ['git', 'diff', '--name-only', since_sha, 'HEAD', '--', '*.md'],
-        capture_output=True, text=True, cwd=REPO_ROOT, check=True
-    )
-    files = []
-    for line in result.stdout.strip().split('\n'):
-        line = line.strip()
-        if not line:
-            continue
-        full_path = os.path.join(REPO_ROOT, line)
-        if os.path.exists(full_path) and is_agent_file(full_path):
-            files.append(full_path)
-    return files
+    """Agent .md files changed since the given commit."""
+    return agent_files(git_paths('diff', '--name-only', '-z', since_sha, 'HEAD', '--', '*.md'))
 
 
 def get_new_agent_files(since_sha):
-    """Get agent .md files that are new (untracked or added) since cursor."""
-    result = subprocess.run(
-        ['git', 'diff', '--name-only', '--diff-filter=A', since_sha, 'HEAD', '--', '*.md'],
-        capture_output=True, text=True, cwd=REPO_ROOT, check=True
-    )
-    files = []
-    for line in result.stdout.strip().split('\n'):
-        line = line.strip()
-        if not line:
-            continue
-        full_path = os.path.join(REPO_ROOT, line)
-        if os.path.exists(full_path) and is_agent_file(full_path):
-            files.append(full_path)
-    return files
+    """Agent .md files added since the given commit."""
+    return agent_files(git_paths('diff', '--name-only', '-z', '--diff-filter=A', since_sha, 'HEAD', '--', '*.md'))
 
 
 # ---------------------------------------------------------------------------
@@ -148,21 +144,8 @@ def is_agent_file(filepath):
 
 
 def get_all_agent_files():
-    """Walk the repo and return all agent .md files."""
-    agent_files = []
-    for root, dirs, files in os.walk(REPO_ROOT):
-        rel_root = os.path.relpath(root, REPO_ROOT)
-        top_dir = rel_root.split(os.sep)[0]
-        if top_dir in SKIP_DIRS or (top_dir.startswith('.') and top_dir != '.'):
-            dirs[:] = []
-            continue
-        for fname in sorted(files):
-            if not fname.endswith('.md'):
-                continue
-            if fname in SKIP_FILES:
-                continue
-            agent_files.append(os.path.join(root, fname))
-    return agent_files
+    """Every tracked agent .md file (is_agent_file skips docs and dot-directories)."""
+    return agent_files(tracked_regular_md())
 
 
 # ---------------------------------------------------------------------------
@@ -234,7 +217,8 @@ def derive_version_from_history(filepath):
 
     # Get commit SHAs oldest-first (reverse) that touched this file
     result = subprocess.run(
-        ['git', 'log', '--format=%H', '--reverse', '--', rel],
+        # the pre-push hook's own metadata commits are not edits to the agent; counting them would bump on every run
+        ['git', 'log', '--format=%H', '--reverse', '--invert-grep', '--fixed-strings', f'--grep={METADATA_COMMIT}', '--', rel],
         capture_output=True, text=True, cwd=REPO_ROOT, check=True
     )
     shas = [s.strip() for s in result.stdout.strip().split('\n') if s.strip()]
@@ -324,18 +308,20 @@ def to_github_handle(name):
 sys.path.insert(0, os.path.join(REPO_ROOT, '.claude', 'skills', 'agent-definition-reviewer', 'scripts'))
 import agent_review as review  # noqa: E402
 
+METADATA_COMMIT = 'chore: update agent metadata (pre-push hook)'  # the subject scripts/hooks/pre-push commits with
 OWNED_FIELDS = ('version', 'author', 'contributors', 'source', 'division')
 
 
 def yaml_scalar(text, plain=True):
-    """Write text as a one-line YAML scalar: plain when allowed and unambiguous, else quoted."""
+    """Write text as a one-line YAML scalar: plain when allowed and unambiguous, else double-quoted, else
+    single-quoted with apostrophes doubled (as scripts/convert.sh yaml_quote does)."""
+    if re.search(r'[\x00-\x1f\x7f]', text):
+        raise review.FrontmatterError(f"cannot write {text!r} as a one-line frontmatter value")
     if plain and re.fullmatch(r'[A-Za-z0-9_.][\w.\-/ ]*', text) and not text.endswith(' '):
         return text
     if '"' not in text and '\\' not in text:
         return f'"{text}"'
-    if "'" not in text:
-        return f"'{text}'"
-    raise review.FrontmatterError(f"cannot write {text!r} as a one-line frontmatter value")
+    return "'" + text.replace("'", "''") + "'"
 
 
 def parse_front_matter(content):
@@ -441,8 +427,12 @@ def process_file(filepath, incremental_since=None):
     if fm == old:
         return False
 
-    with open(filepath, 'w', encoding='utf-8', newline='') as f:
-        f.write(build_content(content, agent, old, fm))
+    # build (and verify) the whole file before touching it, then replace it in one step: a failure leaves it as it was
+    new_content = build_content(content, agent, old, fm)
+    tmp = filepath + '.add-metadata.tmp'
+    with open(tmp, 'w', encoding='utf-8', newline='') as f:
+        f.write(new_content)
+    os.replace(tmp, filepath)
     return True
 
 
@@ -496,8 +486,13 @@ def main():
         print("\nadd-metadata: frontmatter this script will not rewrite (cursor not advanced):\n  " + "\n  ".join(errors),
               file=sys.stderr)
         sys.exit(1)
-    write_cursor(head_sha)
     print(f"\nDone! Updated {count}/{len(files)} agent files.")
+    if count:
+        # The edits are not committed yet; the next run (after they are) rescans the same range, finds nothing to
+        # change and only then moves the cursor, so a failed or abandoned metadata commit is never skipped.
+        print("Cursor not moved: commit these edits, then run again.")
+        return
+    write_cursor(head_sha)
     print(f"Cursor saved: {head_sha[:12]}")
 
 
