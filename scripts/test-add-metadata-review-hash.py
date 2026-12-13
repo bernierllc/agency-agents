@@ -31,7 +31,7 @@ def review_hash(text, rel):
         agent = review.read_agent(text, rel)
     except review.FrontmatterError as exc:
         return f"malformed: {exc}"  # a rewrite that breaks the frontmatter never matches a good hash
-    return None if agent is None else review.content_hash(*agent)
+    return None if agent is None else review.content_hash(agent)
 
 
 NEW_VALUES = dict(version="9.9.9", author="some one", contributors=["a-handle", 'Example "Q" Writer'],
@@ -39,8 +39,8 @@ NEW_VALUES = dict(version="9.9.9", author="some one", contributors=["a-handle", 
 
 
 def rewrite(text, new=NEW_VALUES):
-    fields, old = meta.parse_front_matter(text)
-    return meta.build_content(text, fields, old, dict(old, **new))
+    agent, old = meta.parse_front_matter(text)
+    return meta.build_content(text, agent, old, dict(old, **new))
 
 
 def owned_values(text):
@@ -79,6 +79,14 @@ def check_cases():
         try:
             meta.parse_front_matter(text)
             failures.append(f"case {label}: accepted")
+        except review.FrontmatterError:
+            pass
+    # rewriting these owned lines would change another field, so the rewrite must refuse rather than write
+    for label, text in {"owned key line inside a quoted description": "---\nname: N\ndescription: \"D\nversion: 1.0.0\nzz: y\"\n---\n",
+                        "anchor on an owned value used elsewhere": "---\n" + base + "source: &s here\ntools: *s\n---\n"}.items():
+        try:
+            rewrite(text)
+            failures.append(f"case {label}: rewritten")
         except review.FrontmatterError:
             pass
     return failures

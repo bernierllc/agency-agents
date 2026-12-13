@@ -325,53 +325,39 @@ sys.path.insert(0, os.path.join(REPO_ROOT, '.claude', 'skills', 'agent-definitio
 import agent_review as review  # noqa: E402
 
 OWNED_FIELDS = ('version', 'author', 'contributors', 'source', 'division')
-QUOTED = re.compile(r"""^("[^"\\]*"|'[^']*')[ \t]*(?:#.*)?$""")
-
-
-def scalar_text(value):
-    """The text of a simple YAML value (see review.SIMPLE_VALUE): quotes removed, or a trailing comment dropped."""
-    value = value.strip()
-    m = QUOTED.match(value)
-    if m:
-        return m.group(1)[1:-1]
-    return re.sub(r'(?:^|[ \t])#.*$', '', value).strip()
 
 
 def yaml_scalar(text, plain=True):
-    """Write text as a simple value the reviewer accepts: plain when allowed and unambiguous, else quoted."""
+    """Write text as a one-line YAML scalar: plain when allowed and unambiguous, else quoted."""
     if plain and re.fullmatch(r'[A-Za-z0-9_.][\w.\-/ ]*', text) and not text.endswith(' '):
         return text
     if '"' not in text and '\\' not in text:
         return f'"{text}"'
     if "'" not in text:
         return f"'{text}'"
-    raise review.FrontmatterError(f"cannot write {text!r} as a simple frontmatter value")
+    raise review.FrontmatterError(f"cannot write {text!r} as a one-line frontmatter value")
 
 
 def parse_front_matter(content):
-    """Return (fields, values) for an agent definition, else None. `fields` is the reviewer's raw field map (every
-    line exactly as written); `values` holds the fields this script owns, contributors as a list. Raises
-    review.FrontmatterError when the reviewer would call the file malformed, so nothing is rewritten from a guess."""
+    """Return (agent, values) for an agent definition, else None. `agent` is what the reviewer read (raw field lines
+    and parsed data); `values` holds the fields this script owns as YAML reads them, contributors as a list. Raises
+    review.FrontmatterError when the reviewer calls the file malformed or an owned value is not text, so nothing is
+    rewritten from a guess."""
     agent = review.read_agent(content)
     if agent is None:
         return None
-    fields = agent[0]
     values = {}
     for key in OWNED_FIELDS:
-        if key not in fields:
+        if key not in agent.data:
             continue
-        first, *rest = (line.removesuffix('\r') for line in fields[key])
-        inline = review.KEY_RE.match(first).group(4) or ''
-        extra = [line for line in rest if not review.COMMENT_OR_BLANK.match(line)]
-        if key == 'contributors' and not scalar_text(inline):
-            values[key] = [scalar_text(line.strip()[1:]) for line in extra]  # check_bookkeeping made these list items
-        elif extra:
-            raise review.FrontmatterError(f"frontmatter key {key!r} must be on one line")
-        elif key == 'contributors':
-            values[key] = [c.strip() for c in scalar_text(inline).split(',') if c.strip()]
-        else:
-            values[key] = scalar_text(inline)
-    return fields, values
+        value = agent.data[key]
+        if key == 'contributors' and isinstance(value, str):
+            value = [c.strip() for c in value.split(',') if c.strip()]
+        ok = all(isinstance(c, str) for c in value) if key == 'contributors' and isinstance(value, list) else isinstance(value, str)
+        if not ok:
+            raise review.FrontmatterError(f"frontmatter key {key!r} must be text" + (" or a list of text" if key == 'contributors' else ""))
+        values[key] = value
+    return agent, values
 
 
 def owned_lines(key, value, eol):
@@ -380,9 +366,11 @@ def owned_lines(key, value, eol):
     return [f'{key}: {yaml_scalar(value)}{eol}']
 
 
-def build_content(content, fields, old, new):
+def build_content(content, agent, old, new):
     """Rewrite only the owned fields whose value changed, in place (new ones go before the closing `---`). Every other
-    byte of the file, including line endings, stays as written: review hashes cover it."""
+    byte of the file, including line endings, stays as written: review hashes cover it. Raises
+    review.FrontmatterError unless the result reads back with only those values changed and the same review hash."""
+    fields = agent.fields
     lines = content.split('\n')
     eol = '\r' if lines[0].endswith('\r') else ''
     end = 1 + sum(len(raw) for raw in fields.values())  # index of the closing `---`
@@ -392,7 +380,13 @@ def build_content(content, fields, old, new):
     for key in OWNED_FIELDS:
         if key in new and key not in fields:
             frontmatter += owned_lines(key, new[key], eol)
-    return '\n'.join(lines[:1] + frontmatter + lines[end:])
+    out = '\n'.join(lines[:1] + frontmatter + lines[end:])
+    after = parse_front_matter(out)  # a key line inside another value, an anchor used elsewhere, a duplicate key
+    if (after is None or after[1] != new or review.content_hash(after[0]) != review.content_hash(agent)
+            or {k: v for k, v in after[0].data.items() if k not in OWNED_FIELDS}
+            != {k: v for k, v in agent.data.items() if k not in OWNED_FIELDS}):
+        raise review.FrontmatterError("rewriting the metadata fields would change more than those fields; fix the frontmatter by hand")
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -413,7 +407,7 @@ def process_file(filepath, incremental_since=None):
     if parsed is None:
         print(f"  SKIP (not an agent definition): {os.path.relpath(filepath, REPO_ROOT)}")
         return False
-    fields, old = parsed
+    agent, old = parsed
     fm = dict(old)
 
     if incremental_since and 'author' in fm:
@@ -448,7 +442,7 @@ def process_file(filepath, incremental_since=None):
         return False
 
     with open(filepath, 'w', encoding='utf-8', newline='') as f:
-        f.write(build_content(content, fields, old, fm))
+        f.write(build_content(content, agent, old, fm))
     return True
 
 

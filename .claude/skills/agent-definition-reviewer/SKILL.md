@@ -11,7 +11,7 @@ Agent definitions written for older models carry habits that now backfire: shout
 
 Two halves, each doing its own job:
 
-- `scripts/agent_review.py` (stdlib Python) is deterministic: it finds agent definitions, says which need a review, writes the stamp and reports the cache age. The pre-commit hook runs it.
+- `scripts/agent_review.py` (stdlib Python plus PyYAML, vendored in `scripts/vendor/` so the hook needs no `pip install`) is deterministic: it finds agent definitions, says which need a review, writes the stamp and reports the cache age. The pre-commit hook runs it.
 - You do the judgment: refresh the cache when it is stale, review each definition against the rules, and edit it.
 
 Run the script from the repository root as `python3 <this skill>/scripts/agent_review.py …`, where `<this skill>` is the directory holding this file (in a repo where it is installed, `.claude/skills/agent-definition-reviewer`).
@@ -25,7 +25,7 @@ reviewed_against: agent-guidance/2026-12-13   # the cache version it was reviewe
 reviewed_hash: sha256:3f9c0a1b2c3d4e5f        # hash of the content that was reviewed
 ```
 
-The hash covers every frontmatter line except the bookkeeping fields (`version`, `author`, `contributors`, `source`, `division`, `color`, `emoji`, `vibe`) and the stamp itself, plus the body, exactly as written: keys, quoting, spacing, comments, blank lines and line endings all count, and only the blank lines between the closing `---` and the body are ignored. A field is its `key:` line plus every line up to the next column-zero key. No YAML is interpreted, so re-quoting `name`, re-folding `description` or moving a value onto its `key:` line is a change; agency-agents' `add-metadata.py` writes back every field it does not own exactly as it was. Because bookkeeping lines are left out of the hash, each must be a simple value: one line (a plain one may continue on indented lines), or for `contributors` a list of one-line items, with no anchor, alias, tag or block scalar, so no other field can depend on them. So writing the stamp, bumping `version` or adding contributors does not mark the file as changed; editing the description, tools or body does.
+The hash covers two things. First, every frontmatter line except the bookkeeping fields (`version`, `author`, `contributors`, `source`, `division`, `color`, `emoji`, `vibe`) and the stamp itself, plus the body, exactly as written: keys, quoting, spacing, comments, blank lines and line endings all count, and only the blank lines between the closing `---` and the body are ignored. A field's lines are its column-zero `key:` line plus every line up to the next one. So re-quoting `name`, re-folding `description` or moving a value onto its `key:` line is a change; agency-agents' `add-metadata.py` writes back every field it does not own exactly as it was. Second, every non-bookkeeping field's value as YAML reads it, so a bookkeeping line that changes another field (an anchor or merge used elsewhere, a line YAML reads as part of a quoted value, a bare carriage return starting a new key) changes the hash too. So writing the stamp, bumping `version` or adding contributors does not mark the file as changed; editing the description, tools or body does. `stamp` re-reads what it would write and refuses unless only the stamp changed (a stamp value on several lines, a stamp key line inside another value, a YAML document end `...`): fix the frontmatter by hand, then stamp.
 
 `check` reports one status per definition:
 
@@ -35,7 +35,7 @@ The hash covers every frontmatter line except the bookkeeping fields (`version`,
 | `unreviewed` | no stamp | yes, when the commit changes its content |
 | `changed` | content differs from what was stamped | yes, when the commit changes its content |
 | `outdated` | unchanged, but stamped against an older cache version | no (shows in bulk checks) |
-| `malformed` | has top-level `name` and `description` keys but one is empty, a key is repeated, or a bookkeeping field is not a simple value (see above); has `name` or `description` written another way (an explicit `? name`, an indented mapping), so it may be an agent this reader will not guess at (list it in `.agent-review-ignore` if it is not one); or was an agent definition before this change and no longer reads as one (lost a `---` delimiter, `name` or `description`, or is no longer UTF-8) | yes (every mode) |
+| `malformed` | frontmatter that YAML reads as a mapping with `name` and `description`, but one is empty or not text, or a key is repeated (including one spelled with an escape); frontmatter that is not valid YAML and mentions `name` or `description`, so it may be an agent that cannot be read (list it in `.agent-review-ignore` if it is not one); or was an agent definition before this change and no longer reads as one (lost a `---` delimiter, `name` or `description`, or is no longer UTF-8) | yes (every mode) |
 
 Frontmatter delimiters are `---` at column zero; a BOM and CRLF line endings are fine, and `stamp` keeps both. `stamp` replaces the stamp lines where they are (or adds them before the closing `---`), so no other line changes field. A comment on a stamp line is not kept: `stamp` owns those two lines. It re-reads the file it would write and refuses to write one that would parse differently.
 
@@ -99,7 +99,7 @@ Run when `cache` reports stale (`checked` 30 or more days ago), or when asked.
    ```
 4. List anything that looks like an agent but is not one (examples, templates) in `.agent-review-ignore`.
 
-Existing definitions start `unreviewed` and block nothing until a commit changes their content. "Content" is the hash above, so commits that only touch bookkeeping fields (a metadata script's rewrite) or only move the file pass. In a commit concluding a merge, a file identical to its version in any merge parent passes (it was checked, or not, on that side); a conflict resolution matches no parent and is checked. Sweep existing definitions with a bulk review when convenient.
+Existing definitions start `unreviewed` and block nothing until a commit changes their content. "Content" is the hash above, so commits that only touch bookkeeping fields (a metadata script's rewrite) or only move the file pass. In a commit concluding a merge, a file identical to its version in any merge parent passes (it was checked, or not, on that side); a conflict resolution matches no parent and is checked. A `.md` symlink is read through to its target inside the repository (one that leaves the repository is skipped with a note): a new link to an unreviewed agent, or a change to a linked target, is checked under the link's path. Sweep existing definitions with a bulk review when convenient.
 
 ## Limits
 

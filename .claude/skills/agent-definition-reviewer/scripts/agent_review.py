@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic half of agent-definition-reviewer (stdlib only).
+"""Deterministic half of agent-definition-reviewer (stdlib plus vendored PyYAML).
 
 Finds agent definitions (Markdown with `name` and `description` frontmatter),
 says which need a review, stamps reviewed ones and reports the age of the
@@ -17,10 +17,15 @@ import fnmatch
 import hashlib
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import NamedTuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "vendor"))
+import yaml  # noqa: E402  vendored PyYAML 6.0.2 (vendor/README.md), so the hook needs no pip install
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 CACHE = SKILL_DIR / "guidance" / "cache.md"
@@ -28,25 +33,46 @@ STALE_DAYS = 30
 STAMP_PREFIX = "agent-guidance/"
 STAMP_KEYS = ("reviewed_against", "reviewed_hash")
 # Fields that tools rewrite (agency-agents add-metadata.py) or that carry no instructions. Editing only these is
-# not a content change, so it never asks for a re-review. Their lines are left out of the hash, so each must be a
-# simple value (SIMPLE_VALUE, a plain one may fold onto indented lines) followed only by blank lines, comments and
-# (contributors) list items:
-# nothing that YAML could make another field depend on (an anchor, alias, tag or multi-line value).
-PREAMBLE, DUPLICATES = "\0preamble", "\0duplicates"  # lines before the first key; repeated keys
+# not a content change, so it never asks for a re-review.
 BOOKKEEPING = {"version", "author", "contributors", "source", "division", "color", "emoji", "vibe", *STAMP_KEYS}
-# A top-level key: plain, 'single-quoted' or "double-quoted", then `:` and a space or end of line.
+PREAMBLE = "\0preamble"  # lines before the first key
+# A top-level key line: plain, 'single-quoted' or "double-quoted" key, then `:` and a space or end of line. Used only
+# to find which lines to leave out of the hash and where the stamp lines are; what the file means comes from YAML.
 KEY_RE = re.compile(r"""^(?:"((?:[^"\\]|\\.)*)"|'((?:[^']|'')*)'|([A-Za-z0-9_][\w-]*))[ \t]*:(?:[ \t]+(.*))?$""")
-_SIMPLE = r"""(?:"[^"\\]*"|'[^']*'|[^\s&*!|>\[\]{}'"%@`#,?:-](?:[^#]|(?<=\S)#)*?)"""
-SIMPLE_VALUE = re.compile(rf"^(?:{_SIMPLE})?[ \t]*(?:#.*)?$")
-LIST_ITEM = re.compile(rf"^[ \t]*-[ \t]+{_SIMPLE}[ \t]*(?:#.*)?$")
-COMMENT_OR_BLANK = re.compile(r"^[ \t]*(?:#.*)?$")
-# `name` or `description` written any way other than a top-level `key:` line (an explicit `? name`, an indented
-# mapping): such a file may be an agent this reader cannot read, so it is malformed rather than skipped.
-ANY_AGENT_KEY = re.compile(r"""^[ \t]*(?:\?[ \t]*)?["']?(?:name|description)["']?[ \t]*(?::|#|$)""")
+NAMES_AN_AGENT = re.compile(r"name|description", re.I)  # in frontmatter YAML cannot parse
 
 
 class FrontmatterError(Exception):
-    """An agent definition whose frontmatter this reader will not guess at."""
+    """An agent definition whose frontmatter cannot be read safely."""
+
+
+class Agent(NamedTuple):
+    fields: dict  # top-level key -> its lines exactly as written (line endings kept), PREAMBLE first
+    body: str
+    data: dict  # the frontmatter as YAML reads it
+
+
+class _Loader(yaml.SafeLoader):
+    """SafeLoader that rejects repeated keys (YAML forbids them; PyYAML would keep the last one silently)."""
+
+
+def _mapping(loader, node, deep=False):
+    seen = set()
+    for key_node, _ in node.value:
+        if key_node.tag == "tag:yaml.org,2002:merge":
+            continue  # `<<` merges may be overridden by explicit keys
+        key = loader.construct_object(key_node, deep=True)
+        try:
+            if key in seen:
+                raise FrontmatterError(f"repeated frontmatter key {key!r}")
+            seen.add(key)
+        except TypeError:
+            pass  # an unhashable key; construct_mapping rejects it
+    loader.flatten_mapping(node)
+    return loader.construct_mapping(node, deep=deep)
+
+
+_Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _mapping)
 
 
 VERSION_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:\.(\d+))?$")  # cache version: YYYY-MM-DD, or YYYY-MM-DD.N for a same-day change
@@ -79,7 +105,7 @@ def split_frontmatter(text):
 
 def key_of(m):
     if m.group(1) is not None:
-        return m.group(1)  # only compared with plain key names, which need no escapes
+        return m.group(1)  # escapes left as written: an escaped key is never taken for a bookkeeping key
     if m.group(2) is not None:
         return m.group(2).replace("''", "'")
     return m.group(3)
@@ -87,67 +113,46 @@ def key_of(m):
 
 def parse_fields(fm_lines):
     """Top-level keys, each with its `key:` line and every line up to the next column-zero key, exactly as written
-    (line endings kept). No guessing where a value ends, so no line can fall outside its field."""
-    fields, key, duplicates = {PREAMBLE: []}, PREAMBLE, []
+    (line endings kept). A later repeat of a key replaces it here; YAML parsing rejects repeated keys."""
+    fields, key = {PREAMBLE: []}, PREAMBLE
     for line in fm_lines:
         m = KEY_RE.match(line.removesuffix("\r"))
         if m:
             key = key_of(m)
-            if key in fields:
-                duplicates.append(key)
             fields[key] = []
         fields[key].append(line)
-    if duplicates:  # YAML rejects these; read_agent raises them only if the file is an agent
-        fields[DUPLICATES] = duplicates
     return fields
 
 
-def value_of(fields, key):
-    """The one-line value of a key: the text after `key:`, its comment dropped and simple quotes removed ("" when
-    absent). Only for simple values (bookkeeping fields, the cache header)."""
-    if key not in fields:
-        return ""
-    value = KEY_RE.match(fields[key][0].removesuffix("\r")).group(4) or ""
-    value = re.sub(r"(?:^|[ \t])#.*$", "", value).strip()
-    return value[1:-1] if len(value) > 1 and value[0] == value[-1] and value[0] in "\"'" else value
-
-
-def check_bookkeeping(fields, where):
-    for key in BOOKKEEPING & fields.keys():
-        first, *rest = (line.removesuffix("\r") for line in fields[key])
-        value = KEY_RE.match(first).group(4) or ""
-        items = key == "contributors" and not value.strip()
-        # a plain value may fold onto indented lines; inside a plain scalar `&`, `*` and `!` are text
-        folds = key not in STAMP_KEYS and value.strip()[:1] not in ("", '"', "'")  # stamp owns one line
-        if not SIMPLE_VALUE.match(value) or any(
-                not (COMMENT_OR_BLANK.match(line) or (items and LIST_ITEM.match(line)) or (folds and line[:1] in " \t"))
-                for line in rest):
-            raise FrontmatterError(f"{where}frontmatter key {key!r} must be a one-line value"
-                                   f"{' or a list of one-line items' if key == 'contributors' else ''}, without an anchor, alias or tag")
+def load_yaml(fm_lines, where):
+    try:
+        # every frontmatter line ends in a newline before `---`; without the last one a final block scalar reads differently
+        return yaml.load("".join(line + "\n" for line in fm_lines), Loader=_Loader)
+    except yaml.YAMLError as exc:
+        raise FrontmatterError(f"{where}frontmatter is not valid YAML: {' '.join(str(exc).split())}") from exc
+    except FrontmatterError as exc:
+        raise FrontmatterError(f"{where}{exc}") from exc
 
 
 def read_agent(text, source=None):
-    """Return (fields, body) when text is an agent definition (frontmatter with top-level `name` and `description`
-    keys), else None. Raises FrontmatterError when it is, or may be, one but this reader will not guess at it."""
+    """Return an Agent when text is an agent definition (frontmatter that YAML reads as a mapping with `name` and
+    `description`), else None. Raises FrontmatterError when it is, or may be, one but cannot be read safely."""
     parts = split_frontmatter(text)
     if parts is None:
         return None
-    fields = parse_fields(parts[0])
     where = f"{source}: " if source else ""
-    if "name" not in fields or "description" not in fields:
-        if any(ANY_AGENT_KEY.match(line) for line in parts[0]):
-            raise FrontmatterError(f"{where}`name` and `description` must be top-level `key: value` lines (or, if this "
-                                   f"is not an agent definition, list it in {IGNORE_FILE})")
+    try:
+        data = load_yaml(parts[0], where)
+    except FrontmatterError:
+        if any(NAMES_AN_AGENT.search(line) for line in parts[0]):
+            raise
+        return None  # not YAML and nothing like an agent: a Markdown rule at the top of a document, say
+    if not isinstance(data, dict) or "name" not in data or "description" not in data:
         return None
-    if DUPLICATES in fields:
-        raise FrontmatterError(f"{where}repeated frontmatter key(s): {', '.join(fields[DUPLICATES])}")
-    check_bookkeeping(fields, where)
     for key in ("name", "description"):
-        first, *rest = (line.removesuffix("\r") for line in fields[key])
-        value = (KEY_RE.match(first).group(4) or "").strip()
-        if value in ("", '""', "''") and all(COMMENT_OR_BLANK.match(line) for line in rest):
-            raise FrontmatterError(f"{where}`{key}` must not be empty")
-    return fields, parts[1]
+        if not isinstance(data[key], str) or not data[key].strip():
+            raise FrontmatterError(f"{where}`{key}` must be non-empty text")
+    return Agent(parse_fields(parts[0]), parts[1], data)
 
 
 def read_agent_or_none(text):
@@ -157,15 +162,23 @@ def read_agent_or_none(text):
         return None
 
 
-def content_hash(fields, body):
-    """Every frontmatter line outside the bookkeeping fields and the body, exactly as written (keys, spacing,
-    comments, line endings), apart from the blank lines before the body, which agency-agents add-metadata.py rewrites."""
-    lines = [line for key, field in fields.items() if key not in BOOKKEEPING and key != DUPLICATES for line in field]
-    body_lines = body.split("\n")
+def content_hash(agent):
+    """What a reviewer reviewed: every frontmatter line outside the bookkeeping fields and the body, exactly as written
+    (keys, spacing, comments, line endings; not the blank lines before the body, which agency-agents add-metadata.py
+    rewrites), plus every non-bookkeeping value as YAML reads it, so a bookkeeping line can never change what another
+    field means (an anchor, a merge, a line YAML reads as part of another value) without changing the hash."""
+    lines = [line for key, field in agent.fields.items() if key not in BOOKKEEPING for line in field]
+    body_lines = agent.body.split("\n")
     while body_lines and not body_lines[0].strip():
         body_lines.pop(0)
-    digest = hashlib.sha256(json.dumps([lines, body_lines], ensure_ascii=False).encode()).hexdigest()
+    meaning = repr([(k, v) for k, v in agent.data.items() if k not in BOOKKEEPING])
+    digest = hashlib.sha256(json.dumps([lines, body_lines, meaning], ensure_ascii=False).encode()).hexdigest()
     return "sha256:" + digest[:16]
+
+
+def text_value(data, key):
+    value = data.get(key)
+    return value if isinstance(value, str) else ""
 
 
 def parse_version(text):
@@ -187,12 +200,15 @@ def load_cache():
     if not CACHE.is_file():
         die(f"no guidance cache at {CACHE}")
     parts = split_frontmatter(CACHE.read_text(encoding="utf-8"))
-    fields = parse_fields(parts[0]) if parts else {}
-    version = parse_version(value_of(fields, "version"))
     try:
-        checked = datetime.date.fromisoformat(value_of(fields, "checked"))
-    except ValueError:
-        checked = None
+        data = load_yaml(parts[0], f"{CACHE}: ") if parts else None
+    except FrontmatterError as exc:
+        die(str(exc))
+    data = data if isinstance(data, dict) else {}
+    # YAML reads `2026-12-13` as a date and `2026-12-13.1` as text
+    version = parse_version(str(data.get("version", "")))
+    checked = data.get("checked")
+    checked = checked if isinstance(checked, datetime.date) and not isinstance(checked, datetime.datetime) else None
     if version is None or checked is None:
         die(f"{CACHE} needs `version: YYYY-MM-DD[.N]` and `checked: YYYY-MM-DD` in its frontmatter")
     age = (today() - checked).days
@@ -203,11 +219,11 @@ def stamp_value(cache):
     return STAMP_PREFIX + format_version(cache["version"])
 
 
-def status_of(fields, body, cache):
-    against, recorded = value_of(fields, "reviewed_against"), value_of(fields, "reviewed_hash")
+def status_of(agent, cache):
+    against, recorded = text_value(agent.data, "reviewed_against"), text_value(agent.data, "reviewed_hash")
     if not against.startswith(STAMP_PREFIX) or not recorded:
         return "unreviewed"
-    if recorded != content_hash(fields, body):
+    if recorded != content_hash(agent):
         return "changed"
     stamped = parse_version(against.removeprefix(STAMP_PREFIX))
     if stamped is None:
@@ -233,9 +249,36 @@ def repo_root():
 
 
 def blob(rev, path):
-    """The file's bytes at `rev` ("" is the index), or None when it is not there."""
+    """The entry's bytes at `rev` ("" is the index), or None when it is not there (a symlink's bytes are its target)."""
     r = subprocess.run(["git", "show", f"{rev}:{path}"], capture_output=True)
     return r.stdout if r.returncode == 0 else None
+
+
+def symlinks(rev):
+    """Paths of the symlinks at `rev` ("" is the index)."""
+    if rev == "":
+        out = git("ls-files", "-s", "-z")  # mode sha stage\tpath
+    else:
+        out = git("ls-tree", "-r", "-z", rev)  # mode type sha\tpath
+    return {e.split("\t", 1)[1] for e in out.split("\0") if e.startswith("120000 ")}
+
+
+def resolve(rev, path, links):
+    """(the path a repo-local symlink chain at `rev` ends at, every path on the way), or (None, ...) when it leaves the
+    repo or loops. Checks read the target as the file's content, as every tool that opens the link does."""
+    hops = [path]
+    while path in links:
+        target = (blob(rev, path) or b"").decode("utf-8", "replace")
+        path = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
+        if target.startswith("/") or path == ".." or path.startswith("../") or path in hops:
+            return None, hops
+        hops.append(path)
+    return path, hops
+
+
+def read_at(rev, path, links):
+    real = resolve(rev, path, links)[0]
+    return None if real is None else blob(rev, real)
 
 
 def decode(data):
@@ -254,11 +297,16 @@ def merge_heads():
 
 
 def diffed_files(diff_args, rev, base, parents=()):
-    """(path, text at rev, [prior texts]) for each added, copied, modified or renamed .md file in `git diff diff_args`.
-    Priors are the file at base (None when added or there is no base) and in each extra merge parent."""
+    """(path, bytes at rev, [prior texts]) for each .md file whose content changed in `git diff diff_args`: added,
+    copied, modified or renamed, or a symlink whose target (or a link on the way) changed. Symlinks are read through to
+    their target. Priors are the file at base (None when added or there is no base) and in each extra merge parent."""
+    links = symlinks(rev)
+    base_links = symlinks(base) if base is not None else set()
+    parent_links = [symlinks(p) for p in parents]
+    changed = set(p for p in git("diff", "--name-only", "-z", *diff_args).split("\0") if p)
     # T: a symlink or submodule replaced by a regular file (or back) is a content change too
     toks = git("diff", "--name-status", "-M", "-z", "--diff-filter=ACMRT", *diff_args).split("\0")
-    out, i = [], 0
+    entries, i = [], 0
     while i < len(toks) - 1:
         status = toks[i]
         if status[0] in "RC":
@@ -267,11 +315,23 @@ def diffed_files(diff_args, rev, base, parents=()):
             old = new = toks[i + 1]
             i += 2
         if new.endswith(".md"):
-            text = blob(rev, new)
-            if text is None:
-                die(f"cannot read {new} at {rev or 'the index'}")
-            priors = [None if status[0] == "A" or base is None else decode(blob(base, old))] + [decode(blob(p, new)) for p in parents]
-            out.append((new, text, priors))
+            entries.append((new, old, status[0] == "A"))
+    listed = {new for new, _, _ in entries}
+    for link in sorted(links - listed):
+        if link.endswith(".md") and changed & set(resolve(rev, link, links)[1][1:]):
+            entries.append((link, link, False))
+    out = []
+    for new, old, added in entries:
+        real, _ = resolve(rev, new, links)
+        if real is None:
+            print(f"agent-definition-reviewer: skipped {new}: a symlink that leaves the repository", file=sys.stderr)
+            continue
+        text = blob(rev, real)
+        if text is None:
+            die(f"cannot read {new} at {rev or 'the index'}")
+        priors = [None if added or base is None else decode(read_at(base, old, base_links))]
+        priors += [decode(read_at(p, new, pl)) for p, pl in zip(parents, parent_links)]
+        out.append((new, text, priors))
     return out
 
 
@@ -349,8 +409,8 @@ def cmd_check(args):
             elif content is None:
                 print(f"agent-definition-reviewer: skipped {path}: not UTF-8, so not read as an agent definition", file=sys.stderr)
             continue
-        status = status_of(*agent, cache)
-        if status in NEEDS_REVIEW_AT_COMMIT and any(content_hash(*p) == content_hash(*agent) for p in prior_agents):
+        status = status_of(agent, cache)
+        if status in NEEDS_REVIEW_AT_COMMIT and any(content_hash(p) == content_hash(agent) for p in prior_agents):
             continue  # only bookkeeping fields or the path changed (metadata script, rename, clean merge)
         rows.append((path, status))
     blocking = NEEDS_REVIEW_AT_COMMIT | {"malformed"} | (set() if diff_mode else {"outdated"})
@@ -375,8 +435,8 @@ def cmd_check(args):
 
 def set_stamp(raw, value, digest):
     """Replace each stamp key line where it is (or add it just before the closing ---), keeping the BOM, line endings
-    and every other line, including comments after a stamp line. read_agent has already required each stamp value
-    to be one line, so nothing else belongs to it. A comment on the stamp line itself is not kept: `stamp` owns it."""
+    and every other line. cmd_stamp re-reads the result and refuses it unless only the stamp changed, so a stamp value
+    that runs onto more lines, or a key line that YAML reads as part of another value, is never written over."""
     bom = "\ufeff" if raw.startswith("\ufeff") else ""
     lines = raw[len(bom):].split("\n")
     cr = "\r" if lines[0].endswith("\r") else ""
@@ -406,12 +466,16 @@ def cmd_stamp(args):
             die(str(exc))
         if agent is None:
             die(f"{p} is not an agent definition (needs frontmatter with name and description)")
-        digest = content_hash(*agent)
+        digest = content_hash(agent)
         stamped = set_stamp(raw, value, digest)
         after = read_agent_or_none(stamped)
-        # never write a file the next check would read differently
-        if not after or content_hash(*after) != digest or value_of(after[0], "reviewed_against") != value or value_of(after[0], "reviewed_hash") != digest:
-            die(f"{p}: stamping would change how the file parses; not written")
+        unstamped = {k: v for k, v in agent.data.items() if k not in STAMP_KEYS}
+        # never write a file the next check would read differently, or that changes anything but the stamp
+        if (not after or content_hash(after) != digest or after.data.get("reviewed_against") != value
+                or after.data.get("reviewed_hash") != digest
+                or {k: v for k, v in after.data.items() if k not in STAMP_KEYS} != unstamped):
+            die(f"{p}: stamping would change more than the stamp (a stamp value on several lines, a stamp key line "
+                f"inside another value, or a YAML document end `...`); fix the frontmatter by hand, then stamp")
         p.write_bytes(stamped.encode("utf-8"))
         print(f"stamped    {p} ({value}, {digest})")
     return 0
@@ -436,7 +500,7 @@ def cmd_cache(args):
         CACHE.write_text(text, encoding="utf-8")
         cache = load_cache()
     print(f"cache      {CACHE}")
-    print(f"version    {cache['version']}  (agents are stamped {stamp_value(cache)})")
+    print(f"version    {format_version(cache['version'])}  (agents are stamped {stamp_value(cache)})")
     print(f"checked    {cache['checked']}  ({cache['age_days']} days ago, limit {STALE_DAYS})")
     print(f"stale      {'yes: refresh before reviewing (SKILL.md, Refresh)' if cache['stale'] else 'no'}")
     return 1 if cache["stale"] else 0
