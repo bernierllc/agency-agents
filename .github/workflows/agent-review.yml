@@ -4,15 +4,9 @@ name: Agent Review
 # absent in clones that never installed it): every agent definition whose content
 # changed on this PR must carry a review stamp matching its content. A stamp against
 # older guidance (`outdated`) is advisory here; bulk checks list those for re-review.
+# Runs on every PR: .gitattributes, hooks and scripts all change what these checks see.
 on:
   pull_request:
-    paths:
-      - '**.md'
-      - '.agent-review-ignore'
-      - '.github/workflows/agent-review.yml'
-      - '.claude/skills/agent-definition-reviewer/**'
-      - 'scripts/add-metadata.py'
-      - 'scripts/test-add-metadata-review-hash.py'
 
 permissions:
   contents: read
@@ -29,3 +23,5 @@ jobs:
         run: python3 -I .claude/skills/agent-definition-reviewer/scripts/agent_review.py check --since "origin/${{ github.base_ref }}"
       - name: add-metadata.py keeps every agent's review hash
         run: python3 -I scripts/test-add-metadata-review-hash.py
+      - name: pre-push hook commits only metadata
+        run: bash scripts/test-pre-push-hook.sh

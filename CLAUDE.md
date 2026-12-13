@@ -112,7 +112,7 @@ The script stores its cursor in `.metadata-scan-cursor` (gitignored). On first r
 
 This runs automatically as a **pre-push hook** — you don't need to run it manually.
 
-It rewrites only the fields it owns (`version`, `author`, `contributors`, `source`, `division`); every other line of the frontmatter is written back exactly as it was, so its commits never change an agent's review hash. `scripts/test-add-metadata-review-hash.py` (run by the `Agent Review` workflow) checks that against every agent.
+It rewrites only the fields it owns (`version`, `author`, `contributors`, `source`, `division`); every other line of the frontmatter is written back exactly as it was, so its commits never change an agent's review hash. `scripts/test-add-metadata-review-hash.py` (run by the `Agent Review` workflow) checks that against every agent. It reads frontmatter with the vendored reviewer's parser, so a file the reviewer calls malformed stops the scan (exit 1, cursor not advanced) instead of being rewritten. The pre-push hook refuses to run with uncommitted edits to tracked `.md` files, so its metadata commit holds only metadata (`scripts/test-pre-push-hook.sh`). Dot-directories such as `.claude/` are never scanned.
 
 ## Adding a New Agent
 

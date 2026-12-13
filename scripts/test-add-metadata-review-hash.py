@@ -23,7 +23,7 @@ def load(name, path):
 
 
 meta = load("add_metadata", ROOT / "scripts" / "add-metadata.py")
-review = load("agent_review", ROOT / ".claude" / "skills" / "agent-definition-reviewer" / "scripts" / "agent_review.py")
+review = meta.review  # the vendored agent_review module add-metadata.py reads frontmatter with
 
 
 def review_hash(text, rel):
@@ -34,12 +34,54 @@ def review_hash(text, rel):
     return None if agent is None else review.content_hash(*agent)
 
 
-def rewrite(text):
-    fm, body, had_fm = meta.parse_front_matter(text)
-    assert had_fm
-    fm.update(version="9.9.9", author="someone", contributors=["a-handle", "b-handle"],
-              source="bernierllc/agency-agents", division="elsewhere")
-    return meta.build_front_matter(fm) + "\n\n" + body
+NEW_VALUES = dict(version="9.9.9", author="some one", contributors=["a-handle", 'Example "Q" Writer'],
+                  source="bernierllc/agency-agents", division="elsewhere")
+
+
+def rewrite(text, new=NEW_VALUES):
+    fields, old = meta.parse_front_matter(text)
+    return meta.build_content(text, fields, old, dict(old, **new))
+
+
+def owned_values(text):
+    return meta.parse_front_matter(text)[1]
+
+
+def check_cases():
+    """Frontmatter shapes add-metadata.py used to break (Codex review of #20), each checked for a kept hash, the
+    owned values read back exactly, and nothing else in the file changed."""
+    failures = []
+    base = "name: N\ndescription: D\n"
+    cases = {
+        "quoted key after division": "---\n" + base + "division: x\n\"tools\": Read\n---\nbody\n",
+        "quoted owned key": "---\n" + base + "'division': x\n---\nbody\n",
+        "field named raw": "---\n" + base + "raw: keep me\nversion: 1.0.0\n---\nbody\n",
+        "crlf": "---\r\n" + base.replace("\n", "\r\n") + "version: 1.0.0\r\n---\r\nbody\r\n",
+        "opening delimiter with trailing spaces": "---  \n" + base + "---\nbody\n",
+        "comments on owned values": "---\n" + base + "version: 1.0.0 # bootstrap\ncontributors:\n  - helper # previous\n"
+                                    "---\nbody\n",
+        "body without a blank line": "---\n" + base + "---\nbody\n",
+    }
+    for label, text in cases.items():
+        out = rewrite(text)
+        if review_hash(out, label) != review_hash(text, label):
+            failures.append(f"case {label}: hash changed")
+        if owned_values(out) != {**owned_values(text), **NEW_VALUES}:
+            failures.append(f"case {label}: owned values read back as {owned_values(out)}")
+        kept = [line for line in text.split("\n") if not line.lstrip("'\"").startswith(meta.OWNED_FIELDS)
+                and not line.startswith("  - ")]
+        if [line for line in out.split("\n") if line in kept] != kept:
+            failures.append(f"case {label}: a line it does not own changed")
+    if owned_values(cases["comments on owned values"]) != {"version": "1.0.0", "contributors": ["helper"]}:
+        failures.append("comments were read as part of owned values")
+    for label, text in {"duplicate owned key": "---\n" + base + "division: a\ndivision: b\n---\n",
+                        "duplicate key": "---\n" + base + "tools: a\ntools: b\n---\n"}.items():
+        try:
+            meta.parse_front_matter(text)
+            failures.append(f"case {label}: accepted")
+        except review.FrontmatterError:
+            pass
+    return failures
 
 
 def main():
@@ -59,12 +101,13 @@ def main():
                "tools:\n  - Read\n  # a comment\n  - Grep\nversion: 1.0.0\n---\n\n    indented body\n")
     if review_hash(rewrite(fixture), "fixture") != review_hash(fixture, "fixture"):
         failures.append("fixture")
+    failures += check_cases()
     if checked < 100:
         failures.append(f"only {checked} agent definitions found; expected the repo's agents")
     if failures:
         print("add-metadata.py rewrite changes the review hash of:\n  " + "\n  ".join(failures), file=sys.stderr)
         return 1
-    print(f"ok: add-metadata.py rewrite keeps the review hash of {checked} agent definitions and the fixture")
+    print(f"ok: add-metadata.py rewrite keeps the review hash of {checked} agent definitions and the fixture, and the frontmatter cases")
     return 0
 
 

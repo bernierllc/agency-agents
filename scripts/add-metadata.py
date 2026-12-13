@@ -92,7 +92,7 @@ def get_head_sha():
     """Get the current HEAD commit SHA."""
     result = subprocess.run(
         ['git', 'rev-parse', 'HEAD'],
-        capture_output=True, text=True, cwd=REPO_ROOT
+        capture_output=True, text=True, cwd=REPO_ROOT, check=True
     )
     return result.stdout.strip()
 
@@ -101,7 +101,7 @@ def get_changed_agent_files(since_sha):
     """Get list of agent .md files changed since the given commit."""
     result = subprocess.run(
         ['git', 'diff', '--name-only', since_sha, 'HEAD', '--', '*.md'],
-        capture_output=True, text=True, cwd=REPO_ROOT
+        capture_output=True, text=True, cwd=REPO_ROOT, check=True
     )
     files = []
     for line in result.stdout.strip().split('\n'):
@@ -118,7 +118,7 @@ def get_new_agent_files(since_sha):
     """Get agent .md files that are new (untracked or added) since cursor."""
     result = subprocess.run(
         ['git', 'diff', '--name-only', '--diff-filter=A', since_sha, 'HEAD', '--', '*.md'],
-        capture_output=True, text=True, cwd=REPO_ROOT
+        capture_output=True, text=True, cwd=REPO_ROOT, check=True
     )
     files = []
     for line in result.stdout.strip().split('\n'):
@@ -144,9 +144,7 @@ def is_agent_file(filepath):
     if fname in SKIP_FILES:
         return False
     top_dir = rel.split(os.sep)[0]
-    if top_dir in SKIP_DIRS:
-        return False
-    return True
+    return top_dir not in SKIP_DIRS and not top_dir.startswith('.')
 
 
 def get_all_agent_files():
@@ -155,7 +153,8 @@ def get_all_agent_files():
     for root, dirs, files in os.walk(REPO_ROOT):
         rel_root = os.path.relpath(root, REPO_ROOT)
         top_dir = rel_root.split(os.sep)[0]
-        if top_dir in SKIP_DIRS:
+        if top_dir in SKIP_DIRS or (top_dir.startswith('.') and top_dir != '.'):
+            dirs[:] = []
             continue
         for fname in sorted(files):
             if not fname.endswith('.md'):
@@ -175,7 +174,7 @@ def get_original_author(filepath):
     rel = os.path.relpath(filepath, REPO_ROOT)
     result = subprocess.run(
         ['git', 'log', '--diff-filter=A', '--format=%an', '--', rel],
-        capture_output=True, text=True, cwd=REPO_ROOT
+        capture_output=True, text=True, cwd=REPO_ROOT, check=True
     )
     authors = result.stdout.strip().split('\n')
     return authors[-1] if authors and authors[-1] else 'Unknown'
@@ -186,7 +185,7 @@ def get_all_contributors(filepath):
     rel = os.path.relpath(filepath, REPO_ROOT)
     result = subprocess.run(
         ['git', 'log', '--format=%an', '--', rel],
-        capture_output=True, text=True, cwd=REPO_ROOT
+        capture_output=True, text=True, cwd=REPO_ROOT, check=True
     )
     names = result.stdout.strip().split('\n')
     seen = set()
@@ -204,7 +203,7 @@ def get_contributors_since(filepath, since_sha):
     rel = os.path.relpath(filepath, REPO_ROOT)
     result = subprocess.run(
         ['git', 'log', f'{since_sha}..HEAD', '--format=%an', '--', rel],
-        capture_output=True, text=True, cwd=REPO_ROOT
+        capture_output=True, text=True, cwd=REPO_ROOT, check=True
     )
     names = result.stdout.strip().split('\n')
     seen = set()
@@ -236,7 +235,7 @@ def derive_version_from_history(filepath):
     # Get commit SHAs oldest-first (reverse) that touched this file
     result = subprocess.run(
         ['git', 'log', '--format=%H', '--reverse', '--', rel],
-        capture_output=True, text=True, cwd=REPO_ROOT
+        capture_output=True, text=True, cwd=REPO_ROOT, check=True
     )
     shas = [s.strip() for s in result.stdout.strip().split('\n') if s.strip()]
 
@@ -249,7 +248,7 @@ def derive_version_from_history(filepath):
         # Get the diff stat for this commit on this file
         stat_result = subprocess.run(
             ['git', 'diff', '--numstat', f'{shas[i-1]}..{sha}', '--', rel],
-            capture_output=True, text=True, cwd=REPO_ROOT
+            capture_output=True, text=True, cwd=REPO_ROOT, check=True
         )
         stat_line = stat_result.stdout.strip()
         added, deleted = 0, 0
@@ -267,14 +266,14 @@ def derive_version_from_history(filepath):
         # Get the commit subject for conventional commit hints
         msg_result = subprocess.run(
             ['git', 'log', '-1', '--format=%s', sha],
-            capture_output=True, text=True, cwd=REPO_ROOT
+            capture_output=True, text=True, cwd=REPO_ROOT, check=True
         )
         subject = msg_result.stdout.strip().lower()
 
         # Get the file size at the previous commit for percentage calculation
         size_result = subprocess.run(
             ['git', 'show', f'{shas[i-1]}:{rel}'],
-            capture_output=True, text=True, cwd=REPO_ROOT
+            capture_output=True, text=True, cwd=REPO_ROOT  # absent when that commit deleted the file: counts as 1 line
         )
         prev_lines = len(size_result.stdout.split('\n')) if size_result.stdout else 1
 
@@ -320,86 +319,80 @@ def to_github_handle(name):
 # Front matter parsing and building
 # ---------------------------------------------------------------------------
 
+# The agent-definition-reviewer reads frontmatter for review hashes; reading it the same way here means this script
+# never disagrees with the reviewer about where a field starts or ends, which lines it owns, or what is malformed.
+sys.path.insert(0, os.path.join(REPO_ROOT, '.claude', 'skills', 'agent-definition-reviewer', 'scripts'))
+import agent_review as review  # noqa: E402
+
 OWNED_FIELDS = ('version', 'author', 'contributors', 'source', 'division')
-CLOSING_DELIMITER = re.compile(r'^---[ \t]*$', re.M)
-PREAMBLE = ''  # lines before the first key, kept as written
+QUOTED = re.compile(r"""^("[^"\\]*"|'[^']*')[ \t]*(?:#.*)?$""")
+
+
+def scalar_text(value):
+    """The text of a simple YAML value (see review.SIMPLE_VALUE): quotes removed, or a trailing comment dropped."""
+    value = value.strip()
+    m = QUOTED.match(value)
+    if m:
+        return m.group(1)[1:-1]
+    return re.sub(r'(?:^|[ \t])#.*$', '', value).strip()
+
+
+def yaml_scalar(text, plain=True):
+    """Write text as a simple value the reviewer accepts: plain when allowed and unambiguous, else quoted."""
+    if plain and re.fullmatch(r'[A-Za-z0-9_.][\w.\-/ ]*', text) and not text.endswith(' '):
+        return text
+    if '"' not in text and '\\' not in text:
+        return f'"{text}"'
+    if "'" not in text:
+        return f"'{text}'"
+    raise review.FrontmatterError(f"cannot write {text!r} as a simple frontmatter value")
 
 
 def parse_front_matter(content):
-    """Parse existing YAML front matter. Returns (front_matter_dict, body, had_frontmatter).
-
-    The dict maps each key to its value (for the fields this script reads) and `raw` maps each key, and PREAMBLE,
-    to its lines exactly as written, so build_front_matter rewrites only the fields this script owns."""
-    if not content.startswith('---\n'):
-        return {}, content, False
-
-    close = CLOSING_DELIMITER.search(content, 4)
-    if close is None:
-        return {}, content, False
-
-    fm_text = content[4:close.start()]
-    body = content[close.end():].lstrip('\n')
-
-    fm = {'raw': {PREAMBLE: []}}
-    current_key = PREAMBLE
-
-    for line in fm_text.split('\n')[:-1] if fm_text.endswith('\n') else fm_text.split('\n'):
-        match = re.match(r'^(\w[\w-]*)\s*:\s*(.*)', line)
-        if match:
-            current_key = match.group(1)
-            fm['raw'][current_key] = []
-        fm['raw'][current_key].append(line)
-
-    for key, lines in fm['raw'].items():
-        if key != PREAMBLE:
-            first = re.match(r'^\w[\w-]*\s*:\s*(.*)', lines[0]).group(1)
-            fm[key] = '\n'.join([first] + lines[1:]).strip()
-
-    return fm, body, True
-
-
-def parse_contributors_field(val):
-    """Parse the contributors field value into a list of handles."""
-    if isinstance(val, list):
-        return val
-    # Handle YAML list format: lines starting with -
-    contribs = []
-    for line in val.split('\n'):
-        line = line.strip()
-        if line.startswith('- '):
-            handle = line[2:].strip().strip('"').strip("'")
-            if handle:
-                contribs.append(handle)
-    if contribs:
-        return contribs
-    # Handle comma-separated
-    return [c.strip().strip('"').strip("'") for c in val.split(',') if c.strip()]
-
-
-def build_front_matter(fm):
-    """Build the front matter: every field this script does not own keeps its original lines and position (agent
-    reviews hash those lines, so reformatting them would mark the agent changed); owned fields are rewritten in place,
-    and owned fields the file lacked are appended."""
-    raw = fm.get('raw', {PREAMBLE: []})
-    lines = ['---'] + raw[PREAMBLE]
-
-    def owned(key):
-        val = fm[key]
-        if key == 'contributors':
-            contribs = val if isinstance(val, list) else parse_contributors_field(val)
-            return [f'{key}:'] + [f'  - "{c}"' for c in contribs]
-        return [f'{key}: {val}']
-
-    for key in raw:
-        if key == PREAMBLE:
-            continue
-        lines += owned(key) if key in OWNED_FIELDS and key in fm else raw[key]
+    """Return (fields, values) for an agent definition, else None. `fields` is the reviewer's raw field map (every
+    line exactly as written); `values` holds the fields this script owns, contributors as a list. Raises
+    review.FrontmatterError when the reviewer would call the file malformed, so nothing is rewritten from a guess."""
+    agent = review.read_agent(content)
+    if agent is None:
+        return None
+    fields = agent[0]
+    values = {}
     for key in OWNED_FIELDS:
-        if key in fm and key not in raw:
-            lines += owned(key)
+        if key not in fields:
+            continue
+        first, *rest = (line.removesuffix('\r') for line in fields[key])
+        inline = review.KEY_RE.match(first).group(4) or ''
+        extra = [line for line in rest if not review.COMMENT_OR_BLANK.match(line)]
+        if key == 'contributors' and not scalar_text(inline):
+            values[key] = [scalar_text(line.strip()[1:]) for line in extra]  # check_bookkeeping made these list items
+        elif extra:
+            raise review.FrontmatterError(f"frontmatter key {key!r} must be on one line")
+        elif key == 'contributors':
+            values[key] = [c.strip() for c in scalar_text(inline).split(',') if c.strip()]
+        else:
+            values[key] = scalar_text(inline)
+    return fields, values
 
-    lines.append('---')
-    return '\n'.join(lines)
+
+def owned_lines(key, value, eol):
+    if key == 'contributors':
+        return [f'{key}:{eol}'] + [f'  - {yaml_scalar(c, plain=False)}{eol}' for c in value]  # quoted, as the repo writes them
+    return [f'{key}: {yaml_scalar(value)}{eol}']
+
+
+def build_content(content, fields, old, new):
+    """Rewrite only the owned fields whose value changed, in place (new ones go before the closing `---`). Every other
+    byte of the file, including line endings, stays as written: review hashes cover it."""
+    lines = content.split('\n')
+    eol = '\r' if lines[0].endswith('\r') else ''
+    end = 1 + sum(len(raw) for raw in fields.values())  # index of the closing `---`
+    frontmatter = []
+    for key, raw in fields.items():
+        frontmatter += owned_lines(key, new[key], eol) if key in new and new[key] != old.get(key) else raw
+    for key in OWNED_FIELDS:
+        if key in new and key not in fields:
+            frontmatter += owned_lines(key, new[key], eol)
+    return '\n'.join(lines[:1] + frontmatter + lines[end:])
 
 
 # ---------------------------------------------------------------------------
@@ -407,97 +400,55 @@ def build_front_matter(fm):
 # ---------------------------------------------------------------------------
 
 def process_file(filepath, incremental_since=None):
-    """Add or update metadata on a single agent file.
+    """Add or update metadata on a single agent file. Returns True when it rewrote the file.
 
     If incremental_since is set, only merge in new contributors found
     since that commit (skips full author/contributor rescan).
+    Raises review.FrontmatterError for frontmatter it will not rewrite.
     """
-    with open(filepath, 'r', encoding='utf-8') as f:
+    with open(filepath, 'r', encoding='utf-8', newline='') as f:
         content = f.read()
 
-    fm, body, had_fm = parse_front_matter(content)
-
-    if not had_fm:
-        print(f"  SKIP (no front matter): {os.path.relpath(filepath, REPO_ROOT)}")
+    parsed = parse_front_matter(content)
+    if parsed is None:
+        print(f"  SKIP (not an agent definition): {os.path.relpath(filepath, REPO_ROOT)}")
         return False
-
-    changed = False
+    fields, old = parsed
+    fm = dict(old)
 
     if incremental_since and 'author' in fm:
         # Incremental mode: only update contributors with new names
         new_contributors = get_contributors_since(filepath, incremental_since)
         if new_contributors:
-            existing = set(parse_contributors_field(fm.get('contributors', ''))) if fm.get('contributors') else set()
-            author_handle = fm.get('author', '')
+            existing = set(fm.get('contributors', []))
             for c in new_contributors:
                 handle = to_github_handle(c)
-                if handle != author_handle and handle not in existing:
+                if handle != fm['author']:
                     existing.add(handle)
-                    changed = True
-            if existing:
+            if existing != set(fm.get('contributors', [])):
                 fm['contributors'] = sorted(existing)
-
-        # Always update division in case file was moved
-        new_division = get_division(filepath)
-        if fm.get('division') != new_division:
-            fm['division'] = new_division
-            changed = True
     else:
         # Full mode: set all metadata fields
         author = get_original_author(filepath)
-        contributors = get_all_contributors(filepath)
-        division = get_division(filepath)
-        source = get_source(filepath, author)
-
         author_handle = to_github_handle(author)
-        contributor_handles = []
-        for c in contributors:
-            handle = to_github_handle(c)
-            if handle != author_handle:
-                contributor_handles.append(handle)
+        contributor_handles = [h for h in map(to_github_handle, get_all_contributors(filepath)) if h != author_handle]
 
         if 'version' not in fm or fm['version'] == '1.0.0':
-            derived = derive_version_from_history(filepath)
-            if fm.get('version') != derived:
-                fm['version'] = derived
-                changed = True
-        if 'author' not in fm:
-            fm['author'] = author_handle
-            changed = True
-        if 'contributors' not in fm and contributor_handles:
-            fm['contributors'] = contributor_handles
-            changed = True
-        elif contributor_handles:
-            existing = set(parse_contributors_field(fm.get('contributors', ''))) if fm.get('contributors') else set()
-            for h in contributor_handles:
-                if h not in existing:
-                    existing.add(h)
-                    changed = True
-            if existing:
-                fm['contributors'] = sorted(existing)
-        if 'source' not in fm:
-            fm['source'] = source
-            changed = True
-        if 'division' not in fm:
-            fm['division'] = division
-            changed = True
-        elif fm['division'] != division:
-            fm['division'] = division
-            changed = True
+            fm['version'] = derive_version_from_history(filepath)
+        fm.setdefault('author', author_handle)
+        existing = set(fm.get('contributors', []))
+        if contributor_handles and not existing.issuperset(contributor_handles):
+            fm['contributors'] = sorted(existing | set(contributor_handles))
+        fm.setdefault('source', get_source(filepath, author))
 
-        # If this is a first-time scan, always write to normalize format
-        if incremental_since is None:
-            changed = True
+    # Always update division in case the file was moved
+    fm['division'] = get_division(filepath)
 
-    if not changed:
+    if fm == old:
         return False
 
-    new_fm = build_front_matter(fm)
-    new_content = new_fm + '\n\n' + body
-
-    with open(filepath, 'w', encoding='utf-8') as f:
-        f.write(new_content)
-
+    with open(filepath, 'w', encoding='utf-8', newline='') as f:
+        f.write(build_content(content, fields, old, fm))
     return True
 
 
@@ -505,54 +456,55 @@ def process_file(filepath, incremental_since=None):
 # Main
 # ---------------------------------------------------------------------------
 
+def cursor_is_commit(sha):
+    return subprocess.run(['git', 'cat-file', '-e', f'{sha}^{{commit}}'], capture_output=True, cwd=REPO_ROOT).returncode == 0
+
+
+def process_all(files, mode_of):
+    """Process each file; return (updated count, errors). One bad file does not stop the others."""
+    count, errors = 0, []
+    for filepath in files:
+        rel = os.path.relpath(filepath, REPO_ROOT)
+        try:
+            if process_file(filepath, incremental_since=mode_of(filepath)):
+                count += 1
+                print(f"  Updated: {rel}")
+        except review.FrontmatterError as exc:
+            errors.append(f"{rel}: {exc}")
+    return count, errors
+
+
 def main():
     full_mode = '--full' in sys.argv
 
     head_sha = get_head_sha()
     cursor_sha = read_cursor()
+    if cursor_sha and not full_mode and not cursor_is_commit(cursor_sha):
+        print(f"Cursor {cursor_sha[:12]} is not a commit in this repo — running full scan...")
+        cursor_sha = None
 
     if full_mode or not cursor_sha:
         if full_mode:
             print("Running full metadata scan (--full flag)...")
-        else:
+        elif not os.path.exists(CURSOR_FILE):
             print("No .metadata-scan-cursor found — running full scan...")
-
-        agent_files = get_all_agent_files()
-        count = 0
-        for filepath in agent_files:
-            if process_file(filepath, incremental_since=None):
-                count += 1
-                print(f"  Updated: {os.path.relpath(filepath, REPO_ROOT)}")
-
-        write_cursor(head_sha)
-        print(f"\nDone! Updated {count}/{len(agent_files)} agent files.")
-        print(f"Cursor saved: {head_sha[:12]}")
+        files = get_all_agent_files()
+        count, errors = process_all(files, lambda _: None)
     else:
         print(f"Incremental scan since {cursor_sha[:12]}...")
-
-        # Get files changed since last scan
-        changed_files = get_changed_agent_files(cursor_sha)
-        new_files = get_new_agent_files(cursor_sha)
-
         # New files get a full scan, changed files get incremental
-        all_files = set(changed_files) | set(new_files)
+        new_files = set(get_new_agent_files(cursor_sha))
+        files = sorted(set(get_changed_agent_files(cursor_sha)) | new_files)
+        count, errors = process_all(files, lambda f: None if f in new_files else cursor_sha)
 
-        if not all_files:
-            print("No agent files changed since last scan.")
-            write_cursor(head_sha)
-            return
-
-        count = 0
-        for filepath in sorted(all_files):
-            is_new = filepath in new_files
-            if process_file(filepath, incremental_since=None if is_new else cursor_sha):
-                count += 1
-                label = "NEW" if is_new else "updated"
-                print(f"  {label}: {os.path.relpath(filepath, REPO_ROOT)}")
-
-        write_cursor(head_sha)
-        print(f"\nDone! Processed {count}/{len(all_files)} changed agent files.")
-        print(f"Cursor saved: {head_sha[:12]}")
+    if errors:
+        # The cursor stays put so the next run retries these files.
+        print("\nadd-metadata: frontmatter this script will not rewrite (cursor not advanced):\n  " + "\n  ".join(errors),
+              file=sys.stderr)
+        sys.exit(1)
+    write_cursor(head_sha)
+    print(f"\nDone! Updated {count}/{len(files)} agent files.")
+    print(f"Cursor saved: {head_sha[:12]}")
 
 
 if __name__ == '__main__':
