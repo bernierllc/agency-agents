@@ -170,14 +170,21 @@ def tree_path(filepath):
 
 def git_exact(*argv):
     """stdout (bytes) of a git command naming a scanned file by its exact tree path: git would otherwise precompose a
-    name committed decomposed, or read glob characters in it, and miss its history."""
-    return subprocess.run(['git', '--literal-pathspecs', '-c', 'core.precomposeUnicode=false', *argv],
-                          capture_output=True, cwd=REPO_ROOT).stdout
+    name committed decomposed, or read glob characters in it, and miss its history. A `diff.orderFile` that no longer
+    exists would fail every log and diff, so none is read (the order of a one-file diff never matters)."""
+    r = subprocess.run(['git', '--literal-pathspecs', '-c', 'core.precomposeUnicode=false', '-c', 'diff.orderFile=/dev/null',
+                        *argv],
+                       capture_output=True, cwd=REPO_ROOT)
+    if r.returncode != 0:  # a version or contributor list read from a failed command would be quietly wrong
+        sys.exit(f"add-metadata: git {' '.join(argv)} failed: {r.stderr.decode('utf-8', 'replace').strip()}")
+    return r.stdout
 
 
 def git_log(filepath, *args):
-    """`git log <args>` output for one scanned file, in UTF-8 whatever `i18n.logOutputEncoding` says."""
-    return git_exact('log', '--encoding=UTF-8', *args, '--', tree_path(filepath)).decode('utf-8', 'replace')
+    """`git log <args>` output for one scanned file, in UTF-8 whatever `i18n.logOutputEncoding` says, and without the
+    signature lines `log.showSignature` would mix into it."""
+    return git_exact('log', '--encoding=UTF-8', '--no-show-signature', *args, '--',
+                     tree_path(filepath)).decode('utf-8', 'replace')
 
 
 def get_original_author(filepath):
@@ -234,9 +241,11 @@ def derive_version_from_history(filepath):
     versions = []
     for record in git_log(filepath, '-z', '--reverse', '--format=%H %s').split('\0'):
         sha, _, subject = record.partition(' ')
+        if not sha:  # after the last record
+            continue
         entry = git_exact('ls-tree', '-z', sha, '--', rel).decode('utf-8', 'replace')  # "<mode> <type> <oid>\t<path>"
         mode, _, oid = entry.split('\t', 1)[0].partition(' blob ')
-        if not sha or mode not in review.REGULAR:
+        if mode not in review.REGULAR:
             continue
         text = review.decode(review.blob(oid))
         if text is not None and (text or versions) and (not versions or text != versions[-1][3]):
@@ -245,9 +254,8 @@ def derive_version_from_history(filepath):
     major, minor, patch = 1, 0, 0
 
     for (_, prev_oid, _, prev), (sha, oid, subject, _) in zip(versions, versions[1:]):
-        # blob to blob as text: neither the path's diff attributes (`-diff`) nor a textconv driver changes the count
-        stat_line = git_exact('diff', '--numstat', '--text', '--no-textconv', '--no-ext-diff',
-                              prev_oid, oid).decode('utf-8', 'replace').strip()
+        # blob to blob as text: no diff attribute (`-diff`) or textconv driver changes the count
+        stat_line = git_exact('diff', '--numstat', '--text', '--no-textconv', '--no-ext-diff', prev_oid, oid, '--').decode('utf-8', 'replace').strip()
         added, deleted = 0, 0
         if stat_line:
             parts = stat_line.split('\t')

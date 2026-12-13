@@ -426,8 +426,25 @@ def check_retry():
         nodiff.write_text(long_body.replace("line", "row"))
         git("commit", "-qnam", "chore: update")
         expect[nodiff] = "2.0.0"
+        signed = root / "engineering" / "engineering-signed.md"  # signature lines never enter the history read
+        signed.write_text(long_body)
+        git("add", str(signed))
+        git("commit", "-qnm", "signed")
+        signed.write_text(long_body.replace("line", "row"))
+        key = root.parent / f"{root.name}-signing-key"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True, capture_output=True)
+        subprocess.run(["git", "-c", "gpg.format=ssh", "-c", f"user.signingkey={key}", "commit", "-S", "-qnam",
+                        "chore: update"], cwd=root, check=True, capture_output=True, env=env)
+        expect[signed] = "2.0.0"
+        # a repo that shows signatures in every log, and an order file that no longer exists
+        git("config", "log.showSignature", "true")
+        git("config", "diff.orderFile", str(root / "gone-order-file"))
         (root / ".metadata-scan-cursor").unlink(missing_ok=True)
         run()
+        git("config", "--unset", "log.showSignature")
+        git("config", "--unset", "diff.orderFile")
+        for k in (key, key.with_name(key.name + ".pub")):
+            k.unlink()
         for path, version in expect.items():
             if f"version: {version}" not in path.read_text():
                 failures.append(f"version: {path.name} should derive {version}: {path.read_text()[:120]!r}")
