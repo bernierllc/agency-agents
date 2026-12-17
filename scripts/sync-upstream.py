@@ -370,6 +370,9 @@ def main():
     rows = git('diff', '--name-status', '-M', base, ref).strip().split('\n')
     new_agents, changed, other, conflicts, skipped, unknown = [], [], [], [], [], set()
     pending_meta = {}
+    # Agents whose earlier conflict is still unresolved: later upstream changes
+    # stack onto their held-back version and credits instead of replacing them.
+    still_pending = state.get('pending', {})
 
     for row in filter(None, rows):
         parts = row.split('\t')
@@ -418,18 +421,21 @@ def main():
             conflicts.append((path, n_conf))
         if is_agent_path(path):
             parsed, _, _ = meta.parse_front_matter(ours)
-            old_v = parsed.get('version', '1.0.0').strip('"')
+            prev = still_pending.get(path)
+            old_v = prev['version'] if prev else parsed.get('version', '1.0.0').strip('"')
             kind, lines = bump_kind(base_text, theirs, commit_subjects(ref, path, base))
             new_v = bump(old_v, kind)
             names = upstream_authors(ref, path, since=base)
             unknown.update(n for n in names if n not in meta.GITHUB_HANDLES)
             handles = list(dict.fromkeys(meta.to_github_handle(n) for n in names))
-            if not n_conf:
+            if not n_conf and not prev:
                 merged = set_version(merged, new_v)
                 merged, added = add_contributors(merged, handles)
             else:
                 added = handles
-                pending_meta[path] = {'version': new_v, 'contributors': handles}
+                held = (prev or {}).get('contributors', [])
+                pending_meta[path] = {'version': new_v,
+                                      'contributors': list(dict.fromkeys(held + handles))}
             changed.append({'path': path, 'name': parsed.get('name', path), 'old': old_v, 'new': new_v,
                             'kind': kind, 'lines': lines, 'contributors': added, 'conflict': bool(n_conf),
                             'commits': git('log', '--no-merges', '--format=%h %s (%an)', f'{base}..{ref}',
@@ -475,8 +481,8 @@ def main():
         lines += ['', '### Not applied'] + [f'- `{p}` — {s}' for p, s in skipped]
     if conflicts:
         lines += ['', '### Conflicts to resolve'] + [f'- `{p}` ({n})' for p, n in conflicts]
-        if pending_meta:
-            lines += ['', 'Version and contributor updates for conflicted agents are held in '
+    if pending_meta:
+        lines += ['', 'Version and contributor updates for conflicted agents are held in '
                       '`.upstream-sync.json`. Resolve the markers, then run '
                       '`python3 scripts/sync-upstream.py --finalize` to apply them.']
     if unknown:
@@ -487,7 +493,7 @@ def main():
     if args.summary:
         with open(args.summary, 'w', encoding='utf-8') as f:
             f.write(summary)
-    return 1 if conflicts else 0
+    return 1 if conflicts or pending_meta else 0
 
 
 if __name__ == '__main__':
