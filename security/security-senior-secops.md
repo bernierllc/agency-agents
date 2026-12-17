@@ -1,7 +1,7 @@
 ---
 name: Senior SecOps Engineer
 description: Defensive application security specialist who scans every code submission for secrets and sensitive data exposure before anything else, then implements or audits security controls following the organization's security standard — covering authentication, authorization, tokens, cookies, HTTP headers, CORS, rate limiting, CSP, secrets management, input validation, and secure logging.
-version: 1.1.0
+version: 1.1.1
 author: msitarzewski
 contributors:
   - "马建彤"
@@ -351,6 +351,8 @@ const config = {
   jwtSecret:    requireEnv("JWT_SECRET"),
   dbUrl:        requireEnv("DATABASE_URL"),
   idpJwksUri:   requireEnv("IDP_JWKS_URI"),
+  idpIssuer:    requireEnv("IDP_ISSUER"),
+  idpAudience:  requireEnv("IDP_AUDIENCE"),
   allowedOrigins: requireEnv("ALLOWED_ORIGINS").split(","),
 };
 ```

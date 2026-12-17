@@ -110,15 +110,29 @@ This runs automatically as a **pre-push hook** — you don't need to run it manu
 
 ## Upstream Sync
 
-This fork tracks `msitarzewski/agency-agents` as the `upstream` remote:
+This fork tracks `msitarzewski/agency-agents` as the `upstream` remote. Syncs land as squash merges, so `git merge upstream/main` has no useful merge base and local git history can't credit upstream authors. Use `scripts/sync-upstream.py` instead:
 
 ```bash
-git remote add upstream https://github.com/msitarzewski/agency-agents.git
+git remote add upstream https://github.com/msitarzewski/agency-agents.git   # once
 git fetch upstream main
-git merge upstream/main
+git checkout -b sync/upstream-YYYY-MM-DD
+python3 scripts/sync-upstream.py --dry-run            # see what would change
+python3 scripts/sync-upstream.py --summary sync.md    # apply; sync.md is the PR summary
+./scripts/test-convert-outputs.sh --update            # refresh the conversion manifest
+./scripts/lint-agents.sh
 ```
 
-After merging, run `python3 scripts/add-metadata.py --full` to ensure all new upstream agents get metadata.
+What the script does, starting from the last synced upstream commit in `.upstream-sync.json`:
+
+- **New upstream agents** are copied in with full fork front matter: `author` and `contributors` from upstream git history (mapped to GitHub handles via `GITHUB_HANDLES` in `add-metadata.py`), `version` derived from upstream history, `source`, `division`, and the feedback-loop section.
+- **Changed upstream files** are three-way merged (base = last synced upstream commit, ours = fork, theirs = upstream), so fork front matter and local edits are kept. Changed agents get a semver bump sized to the upstream change (same rules as above) and any new upstream contributors.
+- **Deleted or renamed** upstream files and the generated `scripts/convert-outputs.sha256` are reported, not applied.
+- Conflicts are left with markers and listed; the script exits 1 when there are any. A conflicted agent's version bump and new contributors are held in `.upstream-sync.json` under `pending`; after resolving the markers, run `python3 scripts/sync-upstream.py --finalize` (the next sync run also applies them).
+- Upstream file modes are kept: a new upstream script stays executable, and a mode change on an existing file is applied.
+- Git names with no known GitHub handle are listed; add them to `GITHUB_HANDLES` if you know the handle.
+- New agents still need a README roster row if upstream's README change didn't bring one in.
+
+Don't run `add-metadata.py --full` after a sync: it reads this fork's history, where squashed upstream changes look like fork commits.
 
 ## Conventions
 
