@@ -127,7 +127,8 @@ What the script does, starting from the last synced upstream commit in `.upstrea
 - **New upstream agents** are copied in with full fork front matter: `author` and `contributors` from upstream git history (mapped to GitHub handles via `GITHUB_HANDLES` in `add-metadata.py`), `version` derived from upstream history, `source`, `division`, and the feedback-loop section.
 - **Changed upstream files** are three-way merged (base = last synced upstream commit, ours = fork, theirs = upstream), so fork front matter and local edits are kept. Changed agents get a semver bump sized to the upstream change (same rules as above) and any new upstream contributors.
 - **Deleted or renamed** upstream files and the generated `scripts/convert-outputs.sha256` are reported, not applied.
-- Conflicts are left with markers and listed; the script exits 1 when there are any.
+- Conflicts are left with markers and listed; the script exits 1 when there are any. A conflicted agent's version bump and new contributors are held in `.upstream-sync.json` under `pending`; after resolving the markers, run `python3 scripts/sync-upstream.py --finalize` (the next sync run also applies them).
+- Upstream file modes are kept: a new upstream script stays executable, and a mode change on an existing file is applied.
 - Git names with no known GitHub handle are listed; add them to `GITHUB_HANDLES` if you know the handle.
 - New agents still need a README roster row if upstream's README change didn't bring one in.
 

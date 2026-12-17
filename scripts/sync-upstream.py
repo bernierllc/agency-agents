@@ -24,8 +24,10 @@ Usage:
     python3 scripts/sync-upstream.py --dry-run       # report only
     python3 scripts/sync-upstream.py --base <sha>    # override the last synced commit
     python3 scripts/sync-upstream.py --summary sync-summary.md
+    python3 scripts/sync-upstream.py --finalize      # after resolving conflicts: apply held-back bumps
 
-Afterwards: resolve any conflicts it lists, run
+Afterwards: resolve any conflicts it lists and run --finalize (conflicted
+agents get their version and contributor updates only once resolved), run
 `./scripts/test-convert-outputs.sh --update` to refresh the conversion manifest,
 `./scripts/lint-agents.sh`, and review the diff.
 """
@@ -72,6 +74,68 @@ def git(*args, check=True):
 def show(ref, path):
     r = subprocess.run(['git', 'show', f'{ref}:{path}'], capture_output=True, text=True, cwd=REPO_ROOT)
     return r.stdout if r.returncode == 0 else None
+
+
+def upstream_mode(ref, path):
+    """The git file mode of path at ref ('100644', '100755', ...), or None."""
+    out = git('ls-tree', ref, '--', path).strip()
+    return out.split()[0] if out else None
+
+
+def apply_mode(local, mode):
+    """Match a file's executable bit to a git mode, so synced scripts stay runnable."""
+    if mode not in ('100644', '100755'):
+        return
+    cur = os.stat(local).st_mode
+    want = (cur | 0o111) if mode == '100755' else (cur & ~0o111)
+    if want != cur:
+        os.chmod(local, want)
+
+
+CONFLICT_MARK = re.compile(r'(?m)^(<<<<<<< |=======$|>>>>>>> )')
+
+
+def apply_pending(state, dry_run):
+    """Apply the version and contributor updates held back for conflicted agents.
+
+    A conflicted agent cannot take its metadata edits until its markers are
+    resolved, but the sync point has already moved past its upstream change.
+    The updates wait in .upstream-sync.json under "pending" and are applied on
+    the next run (or --finalize) once the file has no conflict markers.
+    Returns (applied, still_pending) lists of paths.
+    """
+    pending = state.get('pending', {})
+    applied, waiting = [], []
+    for path, item in sorted(pending.items()):
+        local = os.path.join(REPO_ROOT, path)
+        if not os.path.exists(local):
+            waiting.append(path)
+            continue
+        with open(local, encoding='utf-8') as f:
+            text = f.read()
+        if CONFLICT_MARK.search(text):
+            waiting.append(path)
+            continue
+        text = set_version(text, item['version'])
+        text, _ = add_contributors(text, item.get('contributors', []))
+        if not dry_run:
+            with open(local, 'w', encoding='utf-8') as f:
+                f.write(text)
+        applied.append(path)
+    if not dry_run:
+        for path in applied:
+            pending.pop(path, None)
+        if pending:
+            state['pending'] = pending
+        else:
+            state.pop('pending', None)
+    return applied, waiting
+
+
+def write_state(state):
+    with open(STATE_FILE, 'w', encoding='utf-8') as f:
+        json.dump(state, f, indent=2)
+        f.write('\n')
 
 
 def is_agent_path(path):
@@ -275,12 +339,27 @@ def main():
     ap.add_argument('--base', help='last synced upstream commit (default: from .upstream-sync.json)')
     ap.add_argument('--dry-run', action='store_true')
     ap.add_argument('--summary', help='write a Markdown summary to this path')
+    ap.add_argument('--finalize', action='store_true',
+                    help='only apply version/contributor updates held back for resolved conflicts')
     args = ap.parse_args()
 
     state = {}
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, encoding='utf-8') as f:
             state = json.load(f)
+    # Metadata held back by an earlier run's conflicts goes in first, so a
+    # resolved agent never skips its bump.
+    applied, waiting = apply_pending(state, args.dry_run)
+    if applied or waiting or args.finalize:
+        for p in applied:
+            print(f'Applied held-back version/contributors: {p}')
+        for p in waiting:
+            print(f'Still has conflict markers, metadata held back: {p}')
+        if not args.dry_run and (applied or args.finalize):
+            write_state(state)
+    if args.finalize:
+        return 1 if waiting else 0
+
     base = args.base or state.get('commit')
     if not base:
         sys.exit('No sync point: pass --base <upstream sha> (the upstream commit last synced into this fork).')
@@ -290,6 +369,7 @@ def main():
 
     rows = git('diff', '--name-status', '-M', base, ref).strip().split('\n')
     new_agents, changed, other, conflicts, skipped, unknown = [], [], [], [], [], set()
+    pending_meta = {}
 
     for row in filter(None, rows):
         parts = row.split('\t')
@@ -316,6 +396,7 @@ def main():
                     os.makedirs(os.path.dirname(local), exist_ok=True)
                     with open(local, 'w', encoding='utf-8') as f:
                         f.write(content)
+                    apply_mode(local, upstream_mode(ref, path))
                 continue
             else:
                 other.append((path, 'added'))
@@ -323,6 +404,7 @@ def main():
                     os.makedirs(os.path.dirname(local) or REPO_ROOT, exist_ok=True)
                     with open(local, 'w', encoding='utf-8') as f:
                         f.write(show(ref, path))
+                    apply_mode(local, upstream_mode(ref, path))
                 continue
         # Modified upstream
         if not os.path.exists(local):
@@ -347,6 +429,7 @@ def main():
                 merged, added = add_contributors(merged, handles)
             else:
                 added = handles
+                pending_meta[path] = {'version': new_v, 'contributors': handles}
             changed.append({'path': path, 'name': parsed.get('name', path), 'old': old_v, 'new': new_v,
                             'kind': kind, 'lines': lines, 'contributors': added, 'conflict': bool(n_conf),
                             'commits': git('log', '--no-merges', '--format=%h %s (%an)', f'{base}..{ref}',
@@ -356,13 +439,18 @@ def main():
         if not args.dry_run:
             with open(local, 'w', encoding='utf-8') as f:
                 f.write(merged)
+            # Follow an upstream mode change (e.g. a script made executable).
+            old_mode, new_mode = upstream_mode(base, path), upstream_mode(ref, path)
+            if new_mode and new_mode != old_mode:
+                apply_mode(local, new_mode)
 
     if not args.dry_run:
+        pending = dict(state.get('pending', {}), **pending_meta)
         state = {'upstream': UPSTREAM_REPO, 'commit': head,
                  'synced_at': datetime.date.today().isoformat(), 'previous': base}
-        with open(STATE_FILE, 'w', encoding='utf-8') as f:
-            json.dump(state, f, indent=2)
-            f.write('\n')
+        if pending:
+            state['pending'] = pending
+        write_state(state)
 
     lines = [f'## Upstream sync: `{base[:7]}` → `{head[:7]}` ({UPSTREAM_REPO})', '']
     lines.append(f'### New agents ({len(new_agents)})')
@@ -387,6 +475,10 @@ def main():
         lines += ['', '### Not applied'] + [f'- `{p}` — {s}' for p, s in skipped]
     if conflicts:
         lines += ['', '### Conflicts to resolve'] + [f'- `{p}` ({n})' for p, n in conflicts]
+        if pending_meta:
+            lines += ['', 'Version and contributor updates for conflicted agents are held in '
+                      '`.upstream-sync.json`. Resolve the markers, then run '
+                      '`python3 scripts/sync-upstream.py --finalize` to apply them.']
     if unknown:
         lines += ['', '### Git names with no GitHub handle in add-metadata.py (credited by name)']
         lines += [f'- {n}' for n in sorted(unknown)]
