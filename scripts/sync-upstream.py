@@ -92,7 +92,9 @@ def apply_mode(local, mode):
         os.chmod(local, want)
 
 
-CONFLICT_MARK = re.compile(r'(?m)^(<<<<<<< |=======$|>>>>>>> )')
+# Opening and closing markers only, with the labels merge3() writes: a bare
+# "=======" line is also a Markdown heading underline, so it proves nothing.
+CONFLICT_MARK = re.compile(r'(?m)^(<<<<<<< fork|>>>>>>> upstream)$')
 
 
 def apply_pending(state, dry_run):
