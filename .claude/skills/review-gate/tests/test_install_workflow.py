@@ -218,6 +218,17 @@ class VendoredDetector(unittest.TestCase):
                              (SKILL / "scripts" / "check-forged-gate-names.py").read_bytes())
             self.assertNotIn("KEPT", proc.stderr)
 
+    def test_install_reminds_who_must_vet_ci_runner(self):
+        # 5.4.0: the gate and refresh jobs hold credentials and read vars.CI_RUNNER, so every (re-)vendor says so
+        with tempfile.TemporaryDirectory() as repo:
+            proc = install(repo)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            out = " ".join(proc.stdout.split())
+            for part in ("vars.CI_RUNNER", "ephemeral one-job-per-VM runner", "never runs pull-request code",
+                         "a Linux runner", "GATE_REFRESH_APP_*",
+                         "review-gate-doctor.yml installed needs the ephemeral"):
+                self.assertIn(part, out)
+
     def test_linter_is_vendored_and_runs_beside_the_checker(self):
         with tempfile.TemporaryDirectory() as repo:
             proc = install(repo)
@@ -402,6 +413,15 @@ class DoctorJob(unittest.TestCase):
             install(repo, "--doctor-job")
             written = (Path(repo) / ".github" / "workflows" / "review-gate-doctor.yml").read_bytes()
             self.assertEqual(written, (SKILL / "templates" / "review-gate-doctor.yml").read_bytes())
+
+    def test_an_installed_doctor_is_refreshed_without_the_flag(self):
+        """5.4.1: the printed fix command carries no --doctor-job, so a repo that opted in must still get the new file."""
+        with tempfile.TemporaryDirectory() as repo:
+            doctor = Path(repo) / ".github" / "workflows" / "review-gate-doctor.yml"
+            install(repo, "--doctor-job")
+            doctor.write_text("# stale\n")
+            install(repo, "--force")
+            self.assertEqual(doctor.read_bytes(), (SKILL / "templates" / "review-gate-doctor.yml").read_bytes())
 
     def test_job_clones_nothing_and_runs_the_vendored_doctor_strict(self):
         import yaml
