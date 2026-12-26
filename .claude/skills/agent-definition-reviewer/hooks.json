@@ -1,0 +1,12 @@
+{
+  "$schema": "https://raw.githubusercontent.com/bernierllc/agents-environment-config/main/schemas/hooks.schema.json",
+  "version": "1.0.0",
+  "hooks": [],
+  "git": [
+    {
+      "id": "agent-definition-reviewer-pre-commit",
+      "hook_name": "pre-commit",
+      "command": "( s=.claude/skills/agent-definition-reviewer/scripts/agent_review.py; [ -f \"$s\" ] || { echo \"agent-definition-reviewer: no checker at $s, so this commit is blocked. Install it: aec install skill agent-definition-reviewer\" >&2; exit 1; }; python3 -I \"$s\" check --staged ) || exit 1"
+    }
+  ]
+}

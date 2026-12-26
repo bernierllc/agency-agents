@@ -16,18 +16,11 @@ if [ ! -f "$SCRIPT" ]; then
 fi
 
 echo "pre-push: Running incremental metadata scan..."
-python3 "$SCRIPT"
-
-# If the script updated any files, stage and commit them
-CHANGED=$(git diff --name-only -- '*.md')
-if [ -n "$CHANGED" ]; then
-    echo "pre-push: Metadata updated in the following files:"
-    echo "$CHANGED"
-    echo ""
-    echo "pre-push: Auto-staging updated agent metadata..."
-    git add $CHANGED
-    git commit -m "chore: update agent metadata (pre-push hook)"
-    echo "pre-push: Metadata commit created. Push will include it."
+# The hook never stages or commits (`git add` would sweep in unrelated edits): the scan lists the files it rewrote
+# and fails, so they are committed by hand and the push is run again.
+if ! python3 "$SCRIPT" --fail-on-write; then
+    echo "pre-push: push stopped. Commit the files listed as updated (the agent-definition-reviewer pre-commit check runs), fix any listed as not rewritten, then push again." >&2
+    exit 1
 fi
 
 exit 0
