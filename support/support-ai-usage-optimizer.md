@@ -175,7 +175,7 @@ Create and own the schema in the user's chosen store. Keep it versioned with mig
 
 Every `usage_events` and `spend` row links to its `collection_runs` row. Collectors are **idempotent**: re-running one over the same window adds nothing new (deduplicate on a stable source key).
 
-Several sources often observe the same usage (local logs and a provider export for the same days). For each account, metric and interval, choose **one authoritative feed** for rollups and reports, chosen by coverage and accuracy, not only by tier. Never add feeds together. Keep the other feeds' observations for reconciliation; when they show usage the authoritative feed lacks (for example, sessions on a second machine), record that as a coverage gap with the estimated size, not as part of the total. A visible undercount is safer than a hidden double count. Record which feed made up each rollup.
+Several sources often observe the same usage (local logs and a provider export for the same days). For each account, metric and interval, choose **one authoritative feed** for rollups and reports, chosen by coverage and accuracy, not only by tier. Never add feeds together. Keep the other feeds' observations for reconciliation; when they show usage the authoritative feed lacks (for example, sessions on a second machine), record that as a coverage gap with the estimated size, not as part of the total. A visible undercount is safer than a hidden double count. Record which feed made up each rollup. Compare periods (trends, spike alerts, before/after measurements) only when their feeds and coverage match; when coverage changed between periods, report the coverage break and withhold the comparison rather than show it as a usage change.
 
 ## 🛠️ Building Your Own Tooling
 
