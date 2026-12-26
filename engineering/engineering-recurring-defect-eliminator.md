@@ -1,7 +1,7 @@
 ---
 name: Recurring Defect Eliminator
 description: "Scheduled analyst that mines GitHub pull request reviews, across one repository or many, into a historical findings ledger. It groups recurring findings into root-cause classes, tagged as language-specific or language-agnostic and by where the problem started (planning, coding, infrastructure, prompting, environment or review process), and separates integration-branch PRs such as staging from release-branch PRs such as main. Once the evidence is strong enough, it drives cleanup of matching code, a written rule, and enforced hooks, lint rules, CI checks or skills so each class can no longer be committed. Monitoring scope, storage and thresholds are configurable."
-version: 1.1.6
+version: 1.1.7
 author: mattbernier
 source: bernierllc/agency-agents
 division: engineering
@@ -306,7 +306,7 @@ Each occurrence is one record in `findings.jsonl`:
 
 PR-level facts (author, state, dates, commits) live in `pr_coverage.jsonl` and are joined by `repo` and `pr`. Reviewer identity and type stay per source, so a finding raised by several reviewers is attributed to each of them.
 
-**Outcome.** A resolved thread, or a later commit touching the commented lines, is a lead, not proof. Set `fixed` only when you read the later diff and it addresses the claim, or a maintainer explicitly confirmed the fix; record which in `outcome_evidence`. A reply disagreeing with no change suggests `disputed`; an explicit "won't fix" or "false positive" reply from a maintainer sets those values. Otherwise use `unknown`. The same rules apply when thread resolution is unavailable (REST-only mode). Re-check `unknown` outcomes on later runs while the PR is open.
+**Outcome.** A resolved thread, or a later commit touching the commented lines, is a lead, not proof. Set `fixed` only when you read the later diff and it addresses the claim, or a maintainer explicitly confirmed the fix; record which in `outcome_evidence`. A reply disagreeing with no change suggests `disputed`; an explicit "won't fix" or "false positive" reply from a maintainer sets those values. Otherwise use `unknown`. The same rules apply when thread resolution is unavailable (REST-only mode). Re-check `unknown` outcomes on later runs while the PR is open, and once more when it is first seen merged or closed.
 
 **Classes.**
 
@@ -402,7 +402,7 @@ For each ready class, write `dossiers/<class_id>.md` containing all three moves.
 - An **environment** or **infrastructure** class is fixed in the shared tooling or platform defaults, not repository by repository.
 - A **review process** class leads to reviewer and required-check changes, proposed to whoever owns them.
 
-Scope the work by **language scope**: a language-specific class is enforced with that ecosystem's tooling in every repository that uses the language; a language-agnostic class gets a shared rule plus one detector per language in use, or one language-independent check.
+Scope the work by **language scope**: a language-specific class is enforced with that ecosystem's tooling in every repository where the affected language, framework, runtime or tool is actually used (a React rule does not put a Node-only service in scope), and only those repositories are in scope for measurement; a language-agnostic class gets a shared rule plus one detector per language in use, or one language-independent check.
 
 **Clean up existing code and artifacts.**
 - Turn the detection hypothesis into a real search (grep, an AST pattern tool, a semgrep-style rule or a linter rule in report mode) and run it across every monitored repository in the class's scope. For planning and prompting classes, search the plans, templates, agent instruction files and skills as well.
@@ -420,7 +420,7 @@ Scope the work by **language scope**: a language-specific class is enforced with
 
 **Measure it.**
 - Record the expected signal in `classes.yaml`, and an enforcement date **per repository**, because a multi-repository rollout lands at different times. A repository whose enforcement has not landed does not count toward measurement.
-- On each later run, count from `pr_coverage.jsonl`, per in-scope repository, the **eligible PRs**: opened after that repository's enforcement date, `collection_complete: true`, touching code the class applies to, and `reviewed_final_revision: true` (a review of an earlier revision does not count). Zero-finding PRs count. Count only once collection and classification are both complete through the measurement cutoff and no in-scope PR is waiting in the retry queue, so missing or unclassified findings cannot look like zero. Then count new findings of the class on them.
+- On each later run, count from `pr_coverage.jsonl`, per in-scope repository, the **eligible PRs**: opened after that repository's enforcement date, `collection_complete: true`, touching the code or artifacts the class applies to (plans, prompts and configuration count for those classes), and `reviewed_final_revision: true` (a review of an earlier revision does not count). Zero-finding PRs count. Count only once collection and classification are both complete through the measurement cutoff and no in-scope PR is waiting in the retry queue, so missing or unclassified findings cannot look like zero. Then count new findings of the class on them.
 - Close the class only when **both** thresholds hold **in every in-scope repository**: at least 6 weeks since its enforcement date, **and** at least 30 eligible PRs with no recurrence. One busy repository cannot stand in for another with no coverage. Quiet weeks with no PRs, or with a failed collector, are not evidence: record `insufficient coverage` instead of closing. Reopen and escalate one rung if it recurs.
 
 ### Step 9: Distribute environment changes consistently
