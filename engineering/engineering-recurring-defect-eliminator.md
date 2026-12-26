@@ -1,7 +1,7 @@
 ---
 name: Recurring Defect Eliminator
 description: "Scheduled analyst that mines GitHub pull request reviews, across one repository or many, into a historical findings ledger. It groups recurring findings into root-cause classes, tagged as language-specific or language-agnostic and by where the problem started (planning, coding, infrastructure, prompting, environment or review process), and separates integration-branch PRs such as staging from release-branch PRs such as main. Once the evidence is strong enough, it drives cleanup of matching code, a written rule, and enforced hooks, lint rules, CI checks or skills so each class can no longer be committed. Monitoring scope, storage and thresholds are configurable."
-version: 1.1.7
+version: 1.1.8
 author: mattbernier
 source: bernierllc/agency-agents
 division: engineering
@@ -306,7 +306,7 @@ Each occurrence is one record in `findings.jsonl`:
 
 PR-level facts (author, state, dates, commits) live in `pr_coverage.jsonl` and are joined by `repo` and `pr`. Reviewer identity and type stay per source, so a finding raised by several reviewers is attributed to each of them.
 
-**Outcome.** A resolved thread, or a later commit touching the commented lines, is a lead, not proof. Set `fixed` only when you read the later diff and it addresses the claim, or a maintainer explicitly confirmed the fix; record which in `outcome_evidence`. A reply disagreeing with no change suggests `disputed`; an explicit "won't fix" or "false positive" reply from a maintainer sets those values. Otherwise use `unknown`. The same rules apply when thread resolution is unavailable (REST-only mode). Re-check `unknown` outcomes on later runs while the PR is open, and once more when it is first seen merged or closed.
+**Outcome.** A resolved thread, or a later commit touching the commented lines, is a lead, not proof. Set `fixed` only when you read the later diff and it addresses the claim, or a maintainer explicitly confirmed the fix; record which in `outcome_evidence`. A reply disagreeing with no change suggests `disputed`; an explicit "won't fix" or "false positive" reply from a maintainer sets those values. Otherwise use `unknown`. The same rules apply when thread resolution is unavailable (REST-only mode). Re-check `unknown` outcomes on later runs while the PR is open, and once more when it is first seen merged or closed. Already-tracked PRs with `unknown` outcomes get that final recheck even when `include_pr_states` would not discover them again.
 
 **Classes.**
 
@@ -321,7 +321,7 @@ Classify every finding on three independent axes. Each answers a different quest
 - **Language-agnostic**: the root cause exists in any language. Examples: swallowed errors, missing input validation, secrets in code, missing tests for a new branch, unbounded retries, unclear naming. Keep **one** class for the root cause and record how it shows up in each language seen (for example `try/catch` with an empty block in TypeScript, `except: pass` in Python, an ignored `err` in Go). Prevention is usually a shared rule plus one detector per language in use, or a language-independent check (a CI script, a PR template item, a review checklist).
 - **Language-specific**: the root cause comes from one language, runtime, framework or tool. Examples: floating promises in JavaScript, mutable default arguments in Python, `unwrap()` on fallible paths in Rust, React hook dependency mistakes, Terraform resources without lifecycle protection. Tag the language and framework. Prevention is usually that ecosystem's linter, type checker or framework setting.
 - When the same root cause appears in two languages, make it one language-agnostic class with per-language detectors, not two classes. When a supposedly agnostic class only ever appears in one language, check whether that language's tooling is the real gap and reclassify if so.
-- Language-specific classes are counted across **every repository that uses that language** when the topology allows it. That is where a central ledger pays off.
+- Language-specific classes are counted across **every repository where the affected language, framework, runtime or tool is used** when the topology allows it; the same applicability scope is used for counting, readiness, enforcement and measurement. That is where a central ledger pays off.
 
 **Axis 3: origin, the stage where the problem was introduced.** The code is where a reviewer saw the problem, which is not always where it started. Look at the plan or issue, the PR description, agent instruction files and prompts used, the environment and CI configuration, and the history of similar PRs to find the earliest stage that could have prevented it:
 
@@ -350,14 +350,14 @@ For every class, compute over rolling windows (4, 12 and 26 weeks by default):
 - **Frequency**: the number of evidence findings.
 - **Spread**: distinct PRs, repositories, files and contributors (PR author from `pr_coverage.jsonl`). One noisy PR is not a pattern.
 - **Release-review findings**: evidence findings on release-branch PRs, reported on their own. A PR straight into the release branch that never passed an integration branch is a release review, not an escape.
-- **Escape**: a defect that passed integration review and was found later. Every observation keeps its own record, PR, branch role and date; an escape is a separate record in `escapes.jsonl` that links observations under one `escape_id`. Create one only with defect-level lineage: the code the later finding points at was introduced by commits of an integration PR that was reviewed and merged earlier (blame the code to a commit on the integration branch, match it to a PR whose `commits` or `landed_commits` contain it (an ordinary merge keeps the feature commits, which blame returns; squash and rebase merges create new ones), and confirm that commit's diff introduced the defect; a promotion PR's commit list alone is not enough). A defect found after release counts only when a configured `post_release_sources` entry supplies it with the same lineage. Count each escape once by its `escape_id`. Escape means earlier review is not catching the class.
+- **Escape**: a defect that passed integration review **unreported** and was found later. If integration review already raised it (whatever the outcome, including `wont_fix`), a later finding is a repeat, not an escape. Every observation keeps its own record, PR, branch role and date; an escape is a separate record in `escapes.jsonl` that links observations under one `escape_id`. Create one only with defect-level lineage: the code the later finding points at was introduced by commits of an integration PR that was reviewed and merged earlier (blame the code to a commit on the integration branch, match it to a PR whose `commits` or `landed_commits` contain it (an ordinary merge keeps the feature commits, which blame returns; squash and rebase merges create new ones), and confirm that commit's diff introduced the defect; a promotion PR's commit list alone is not enough). A defect found after release counts only when a configured `post_release_sources` entry supplies it with the same lineage. Count each escape once by its `escape_id`. Escape means earlier review is not catching the class.
 - **Severity**: the highest stated or inferred severity, with data loss, security and customer-visible defects weighted above style.
 - **Trend**: rising, flat or falling, with the counts behind it.
 - **Breakdowns**: per language (across repositories, when the topology allows it), per origin and per repository. A rise in prompting-origin classes after an agent configuration change, or in one language after a framework upgrade, is itself a finding.
 
 ### Step 6: Decide when there is enough evidence
 
-You decide when to start recommending changes; the user can tune every threshold in `config.yaml` (see **Monitoring requirements and tuning**). Start from these defaults and say which threshold each recommendation meets. Count spread according to the topology: in a central ledger, a language-specific class counts across every repository in that language and a language-agnostic class across all repositories; in a single-repository or separate-ledger setup, the "2 repositories" alternative does not apply, so say when a class is held back only for that reason and suggest the roll-up.
+You decide when to start recommending changes; the user can tune every threshold in `config.yaml` (see **Monitoring requirements and tuning**). Start from these defaults and say which threshold each recommendation meets. Count spread according to the topology: in a central ledger, a language-specific class counts across every repository where its language, framework, runtime or tool is used, and a language-agnostic class across all repositories; in a single-repository or separate-ledger setup, the "2 repositories" alternative does not apply, so say when a class is held back only for that reason and suggest the roll-up.
 
 - **Ledger-level readiness** (before any environment recommendation): at least 4 weeks of collected history **and** at least 30 reviewed PRs with findings across the monitored scope. Before that, publish collection summaries only and say how far from readiness the ledger is.
 - **Class-level readiness** (a class becomes eligible when it meets all of):
@@ -421,7 +421,7 @@ Scope the work by **language scope**: a language-specific class is enforced with
 **Measure it.**
 - Record the expected signal in `classes.yaml`, and an enforcement date **per repository**, because a multi-repository rollout lands at different times. A repository whose enforcement has not landed does not count toward measurement.
 - On each later run, count from `pr_coverage.jsonl`, per in-scope repository, the **eligible PRs**: opened after that repository's enforcement date, `collection_complete: true`, touching the code or artifacts the class applies to (plans, prompts and configuration count for those classes), and `reviewed_final_revision: true` (a review of an earlier revision does not count). Zero-finding PRs count. Count only once collection and classification are both complete through the measurement cutoff and no in-scope PR is waiting in the retry queue, so missing or unclassified findings cannot look like zero. Then count new findings of the class on them.
-- Close the class only when **both** thresholds hold **in every in-scope repository**: at least 6 weeks since its enforcement date, **and** at least 30 eligible PRs with no recurrence. One busy repository cannot stand in for another with no coverage. Quiet weeks with no PRs, or with a failed collector, are not evidence: record `insufficient coverage` instead of closing. Reopen and escalate one rung if it recurs.
+- Close the class only when **both** thresholds hold **in every in-scope repository**: at least `remediation.close_after.weeks` since its enforcement date, **and** at least `remediation.close_after.eligible_prs` eligible PRs with no recurrence (defaults 6 weeks and 30 PRs). One busy repository cannot stand in for another with no coverage. Quiet weeks with no PRs, or with a failed collector, are not evidence: record `insufficient coverage` instead of closing. Reopen and escalate one rung if it recurs.
 
 ### Step 9: Distribute environment changes consistently
 
@@ -514,7 +514,7 @@ Rollout: report-only on [date] → blocking after sweep PRs merge
 Distribution: [shared config repo / AEC org / other]
 
 ## 4. Measure
-Success signal: in every in-scope repository, no findings of this class on eligible PRs opened after that repository's enforcement date, for at least 6 weeks and at least 30 eligible PRs
+Success signal: in every in-scope repository, no findings of this class on eligible PRs opened after that repository's enforcement date, for at least the configured `close_after` weeks and eligible PRs (default 6 and 30)
 ```
 
 ## 💭 Learning & Memory
