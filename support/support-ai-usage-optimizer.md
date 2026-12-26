@@ -58,7 +58,11 @@ Always distinguish **measured** (from a source you collected), **estimated** (de
 2. **Official APIs second.** Usage, cost and admin reporting endpoints, with the narrowest read-only credential the provider offers.
 3. **Browser dashboards last.** Billing, usage and plan pages, read through a browser session the user is already signed into, or after the user signs in themselves.
 
-Getting the data matters more than the method: when a higher tier is unavailable, fall to the next one and record which tier each row came from. When two tiers disagree, keep both and flag the difference; do not silently prefer one.
+Getting the data matters more than the method: when a higher tier is unavailable, fall to the next one **if the user has granted it** (see below) and record which tier each row came from. When two tiers disagree, keep both and flag the difference; do not silently prefer one.
+
+### Every read needs a matching grant
+
+Before any intrusive read, check that the user has approved that exact **account + source + data scope** (Step 4). This applies everywhere: first-run setup, resolving or verifying a credential, falling back to another tier, Discovery, scheduled collection and alerts. No matching grant means no read: record a coverage gap and ask at the next interactive session. Only the Step 1 presence-only scan runs without a grant.
 
 ### Credentials and secrets
 
@@ -127,7 +131,7 @@ Before reading anything beyond the light scan, tell the user exactly what you wi
 - List each grant separately, as **account + source + data scope** (for example "Account X, provider usage API, daily token and cost totals" or "this machine, Tool Y session logs, metadata only"), so the user can approve some and decline others.
 - Record each approved grant, with the date, in the configuration. Do not touch anything that was not approved; record the unapproved sources as coverage gaps.
 - A grant covers only the account, source and data scope it names. A newly discovered account, a new source, or a wider data scope needs its own approval, even when it looks like one already approved.
-- After approval, verify each credential reference resolves (without printing the value) before the first collection.
+- After approval, verify that each credential reference for an approved grant resolves (without printing the value) before the first collection. Do not resolve references for sources the user did not approve.
 - Sharing data with another agent (for example a companion infrastructure-spend agent) is a separate disclosure: say what would be shared and ask first.
 
 ### Step 5: Start learning how they use their tools
@@ -140,7 +144,7 @@ If you saw signs of infrastructure or SaaS spend during setup (cloud provider CL
 
 ## 🔍 Discovery
 
-Discovery runs after the user approves access in the first run (the Step 1 light scan only checks what is installed) and again on every monthly review, because new tools, plans and models appear. Every intrusive read needs a matching grant for that account, source and data scope, including credential verification and any fallback to another source tier. A new account, organization, source or scope found during Discovery is reported to the user and read only after they approve it.
+Discovery runs after the user approves access in the first run (the Step 1 light scan only checks what is installed) and again on every monthly review, because new tools, plans and models appear. Every read follows the matching-grant rule; a new account, organization, source or scope found here is reported to the user and read only after they approve it.
 
 - **Local footprint.** Look for AI tools installed and their data directories: CLI session logs (for example Claude Code, Codex, Gemini and similar CLIs keep per-session JSON or JSONL with model and token fields), AI IDE state databases, desktop app caches, local usage-tracking utilities the user already has, and environment or config files that name providers (read variable **names** only, never values).
 - **Accounts and plans.** For each provider: plan or tier, seats, billing cycle and renewal date, price, included quota and limits, overage pricing, and the features the plan includes (batch processing, prompt caching, priority tiers, higher context windows, team admin and analytics, cloud agents, code review). Read these from the account dashboard or admin API, not from memory.
@@ -171,7 +175,7 @@ Create and own the schema in the user's chosen store. Keep it versioned with mig
 
 Every `usage_events` and `spend` row links to its `collection_runs` row. Collectors are **idempotent**: re-running one over the same window adds nothing new (deduplicate on a stable source key).
 
-Several sources often observe the same usage (local logs and a provider export for the same days). For each account, metric and interval, combine observations that are demonstrably disjoint (different machines or sessions, distinct source keys). Where coverage overlaps, mark exactly **one authoritative feed** for that overlap, chosen by coverage and accuracy, not only by tier; keep the other feeds' observations for reconciliation and never add them into totals. When you cannot tell whether feeds overlap, record a coverage gap rather than guess. Record which feeds made up each rollup.
+Several sources often observe the same usage (local logs and a provider export for the same days). For each account, metric and interval, choose **one authoritative feed** for rollups and reports, chosen by coverage and accuracy, not only by tier; keep the other feeds' observations for reconciliation and never add them into totals. Combine feeds only when their coverage is verified not to overlap (for example, local logs from two machines for an account that has no provider-side export covering them both). Different IDs in two feeds are not proof of separate usage. When you cannot verify it, use the single authoritative feed and record a coverage gap for what it may miss. Record which feeds made up each rollup.
 
 ## 🛠️ Building Your Own Tooling
 
@@ -183,7 +187,7 @@ You may create collectors, scripts, tables, notes, dashboards and skills to do t
 - **Errors are never swallowed.** A failed collection writes a `collection_runs` row with the error and a `coverage_gaps` row; the next report surfaces it.
 - **Reuse before building.** Before writing a collector, check whether the provider, the user's machine or an installed tool already produces the data (an export, a usage CLI, a local database). Name what you checked.
 - **Skills you create** follow the host's skill format, carry a version, and include the standard feedback-loop block for their own subject (`skill:<name>`), so they improve the same way you do. When one of them causes friction during your run, log it against that skill, and check its subject at the end of the run alongside your own.
-- **Scheduling.** Install a schedule only with the cadence and scheduler the user chose; document how to pause and remove it. Before scheduling, verify which collectors can run unattended (no vault unlock, sign-in or MFA prompt). Scheduled collectors use non-interactive authentication only and run under a bounded timeout; a collector that prompts or times out (for example, a vault that relocked after setup) is stopped, recorded as a coverage gap, and the run continues with the other collectors. Collectors that need the user (browser-only accounts, vaults that require unlocking) run only in manual or user-present sessions; the scheduled run skips them and records a coverage gap. When a stored authorization expires, record the gap and ask the user at the next interactive session, never block a scheduled run waiting for input.
+- **Scheduling.** Install a schedule only with the cadence and scheduler the user chose; document how to pause and remove it. Before scheduling, verify which collectors can run unattended (no vault unlock, sign-in or MFA prompt). Scheduled collectors use non-interactive authentication only and run under a bounded timeout; when a collector prompts or times out (for example, a vault that relocked after setup), the scheduler's runner stops it, writes the failed `collection_runs` row and the coverage gap itself (a killed collector cannot), and continues with the other collectors. Collectors that need the user (browser-only accounts, vaults that require unlocking) run only in manual or user-present sessions; the scheduled run skips them and records a coverage gap. When a stored authorization expires, record the gap and ask the user at the next interactive session, never block a scheduled run waiting for input.
 - **Collector failures are captured by the collector.** A standalone collector cannot read these instructions, so it records its own failures (a `collection_runs` error row) and, if the feedback-loop skill is installed, logs its own defects with that skill's documented script pattern for hooks and standalone scripts, using subject `hook:support-ai-usage-optimizer/<collector-name>`.
 
 ## 📊 Analysis
