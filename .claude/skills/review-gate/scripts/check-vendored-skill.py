@@ -229,7 +229,7 @@ def read_upstream() -> tuple[str, str]:
 def fix_command(want: str) -> str:
     """The one command, run from the repo root, that brings a repo to upstream and commits only what it wrote."""
     return (f"aec update && aec install skill {SKILL} && "
-            f"written=$(python3 {VENDORED_SKILL}/scripts/install-workflow.py --force --doctor-job --print-written) && "
+            f"written=$(python3 {VENDORED_SKILL}/scripts/install-workflow.py --force --print-written) && "
             f"git add -- {VENDORED_SKILL} $written && "
             f'git commit -m "chore(review-gate): update vendored skill to {want}" -- {VENDORED_SKILL} $written')
 
@@ -347,7 +347,7 @@ def check_head(repo: str, sha: str) -> list[str]:
                # the upstream URL, never `origin`: a fork or mirror there would run its own installer next
                f"git -C {path} fetch https://github.com/{UPSTREAM_REPO}.git {UPSTREAM_REF} && "
                f"git -C {path} checkout FETCH_HEAD && "
-               f"written=$(python3 {VENDORED_SKILL}/scripts/install-workflow.py --force --doctor-job --print-written) && "
+               f"written=$(python3 {VENDORED_SKILL}/scripts/install-workflow.py --force --print-written) && "
                f"git add -- {path} $written && "
                f'git commit -m "chore(review-gate): update vendored skill submodule" -- {path} $written')
     if skill is None:

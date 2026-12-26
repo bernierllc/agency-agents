@@ -104,7 +104,10 @@ class VendoredBehind(unittest.TestCase):
                 self.assertEqual(after.returncode, 0, after.stdout)
                 self.assertIn(f"OK vendored skill {VENDORED} {self.up.version} matches upstream {self.up.version}",
                               after.stdout)
-                self.assertEqual((self.repo / DOCTOR_JOB).read_bytes(), TEMPLATE_DOCTOR_JOB)
+                if job is None:  # 5.4.1: the doctor runs PR code on vars.CI_RUNNER; the fix never opts a repo into it
+                    self.assertFalse((self.repo / DOCTOR_JOB).exists())
+                else:
+                    self.assertEqual((self.repo / DOCTOR_JOB).read_bytes(), TEMPLATE_DOCTOR_JOB)
                 self.assertEqual(self.git("status", "--porcelain"), "")  # everything it wrote was committed
                 self.assertNotIn("__pycache__", self.git("ls-files"))  # nor bytecode the scripts left behind
                 self.assertEqual(self.git("log", "-1", "--format=%s").strip(),
@@ -338,10 +341,13 @@ class GateMode(VendoredBehind):
     def test_a_submodule_pin_does_not_excuse_the_installed_copies(self):
         up, _ = self.gitlink_repo()
         self.commit(Path("scripts") / "check-review-gate.py", b"# stale\n")
-        self.assert_fails(self.gate(FAKE_UPSTREAM_GIT=str(up)),
+        proc = self.gate(FAKE_UPSTREAM_GIT=str(up))
+        self.assert_fails(proc,
                           f"FAIL scripts/check-review-gate.py differs from {VENDORED}/scripts/check-review-gate.py",
                           "git -C .claude/skills fetch https://github.com/bernierllc/claude-skills.git main",
-                          "install-workflow.py --force --doctor-job --print-written) && git add -- .claude/skills $written")
+                          "install-workflow.py --force --print-written) && git add -- .claude/skills $written")
+        # 5.4.1: the doctor runs PR code on vars.CI_RUNNER, so the printed fix never opts a repo into it
+        self.assertNotIn("--doctor-job", proc.stdout)
 
     def test_a_deleted_refresh_workflow_fails(self):
         """Without review-gate-refresh.yml a green gate outlives a release unnoticed, so it is an installed copy."""

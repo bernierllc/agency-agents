@@ -153,6 +153,7 @@ Building the future, one commit at a time.
 | 🧱 [CMS Developer](engineering/engineering-cms-developer.md) | WordPress & Drupal themes, plugins/modules, content architecture | Code-first CMS implementation and customization |
 | 📧 [Email Intelligence Engineer](engineering/engineering-email-intelligence-engineer.md) | Email parsing, MIME extraction, structured data for AI agents | Turning raw email threads into reasoning-ready context |
 | 🔍 [Code Review Quality Gate](engineering/engineering-code-review-quality-gate.md) | Automated code review, quality enforcement | PR quality gates, automated review standards |
+| 🔁 [Recurring Defect Eliminator](engineering/engineering-recurring-defect-eliminator.md) | Scheduled PR-review mining across one or many repos; classes by language scope and origin (planning, coding, infra, prompting, environment) | Turning repeated review findings into code cleanup, rules, and enforced hooks/CI checks so the same class stops recurring |
 | 🗄️ [Database Migration Agent](engineering/engineering-database-migration-agent.md) | Schema migrations, data transformation | Database schema changes, migration planning |
 | 📱 [Frontend Developer - Tamagui](engineering/engineering-frontend-tamagui.md) | Tamagui, cross-platform React Native/Web UI | Universal UI with Tamagui, styled components |
 | 🎙️ [Voice AI Integration Engineer](engineering/engineering-voice-ai-integration-engineer.md) | Speech-to-text pipelines, Whisper, ASR, speaker diarization | End-to-end transcription pipelines, audio preprocessing, structured transcript delivery |

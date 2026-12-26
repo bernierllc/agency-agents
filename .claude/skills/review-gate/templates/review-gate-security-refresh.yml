@@ -59,7 +59,7 @@ jobs:
     name: Security Refresh
     # a push to another branch runs that branch's copy of this file: only the default branch's acts
     if: github.event_name != 'push' || github.ref_name == github.event.repository.default_branch
-    runs-on: ubuntu-24.04 # holds GATE_REFRESH_APP_* secrets: GitHub-hosted only, never the CI_RUNNER variable (5.2.3)
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }} # holds GATE_REFRESH_APP_* secrets; vars is set by people with write access or org admins, never by a PR; CI_RUNNER must be an ephemeral one-job-per-VM runner, or one that never runs PR code (SKILL.md, 5.4.0)
     timeout-minutes: 15
     env:
       # a secret cannot be tested in a step `if`; "true" only when both are set in this repo

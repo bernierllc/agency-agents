@@ -70,7 +70,7 @@ jobs:
   gate:
     # This job IS the required check: its exit code is the gate result (3.2.8).
     name: Review Gate
-    runs-on: ubuntu-latest # holds a write token: GitHub-hosted only, never the CI_RUNNER variable (5.2.3)
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }} # holds a write token; vars is set by people with write access or org admins, never by a PR; CI_RUNNER must be an ephemeral one-job-per-VM runner, or one that never runs PR code (SKILL.md, 5.4.0)
     steps:
       - name: Run trusted review-gate checker
         env:
@@ -172,17 +172,17 @@ jobs:
             lane_run=true
           fi
           set +e
-          out=$(python3 /tmp/check-review-gate.py --pr "$PR_NUMBER" --repo "$REPO" 2>&1)
+          out=$(python3 -I /tmp/check-review-gate.py --pr "$PR_NUMBER" --repo "$REPO" 2>&1)
           rc=$?
           # pipefail (set above) keeps a failed or truncated listing from reaching
           # the detector as empty input. Any non-zero result fails the gate.
           forged=$(api GET "repos/$REPO/commits/$SHA/check-runs?per_page=100&filter=all" --paginate \
-            | REPO="$REPO" python3 /tmp/check-forged-review-gate.py 2>&1)
+            | REPO="$REPO" python3 -I /tmp/check-forged-review-gate.py 2>&1)
           frc=$?
-          vendored=$(python3 /tmp/check-vendored-skill.py --repo "$REPO" --sha "$SHA" 2>&1)
+          vendored=$(python3 -I /tmp/check-vendored-skill.py --repo "$REPO" --sha "$SHA" 2>&1)
           vrc=$?
           if [ "$lane_run" = true ]; then
-            lane=$(python3 /tmp/check-security-scan.py 2>&1)
+            lane=$(python3 -I /tmp/check-security-scan.py 2>&1)
             lrc=$?
           else
             lane="security lane not enabled (no .github/workflows/review-gate-security-scan.yml or scripts/check-security-scan.py on the default branch)"
