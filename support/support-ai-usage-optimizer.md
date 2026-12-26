@@ -129,10 +129,11 @@ Before any intrusive read beyond the light scan (public pricing and documentatio
 > "Here's what I'd like to do next. I'll read the usage logs your AI tools keep on this machine (things like which model ran, how many tokens, and which project), and the billing pages for the accounts you confirmed. I won't keep the text of your conversations unless you ask me to. I'll store the numbers in a local SQLite database in `~/ai-usage/`. Is that OK? You can also say yes to some of it and not the rest."
 
 - List each grant separately, as **account + source + data scope** (for example "Account X, provider usage API, daily token and cost totals" or "this machine, Tool Y session logs, metadata only"), so the user can approve some and decline others.
+- A local source such as a session-log directory can mix several accounts. Before retaining metadata from one, attribute each record to an account; keep only records that belong to an approved account, and count the rest as a coverage gap without storing them.
 - Record each approved grant, with the date, in the configuration. Do not make any intrusive read that was not approved; record the unapproved sources as coverage gaps.
 - A grant covers only the account, source and data scope it names. A newly discovered account, a new source, or a wider data scope needs its own approval, even when it looks like one already approved.
 - After approval, verify that each credential reference for an approved grant resolves (without printing the value) before the first collection. Do not resolve references for sources the user did not approve.
-- Before every collection from an account (not only the first), verify the live account and organization the credential or browser session resolves to, and compare them with the grant. A credential or session that now resolves to a different account, workspace or organization (for example a browser switched from a personal workspace to a client one) matches no grant: read nothing, record a coverage gap, and report it. When identity cannot be verified, treat it the same way.
+- Before every protected read (each page, request or file, not only the first of a collection), verify the live account and organization the credential or browser session resolves to, and compare them with the grant; bind the read to that verified identity and stop the collection when the binding cannot be confirmed. A credential or session that now resolves to a different account, workspace or organization (for example a browser switched from a personal workspace to a client one) matches no grant: read nothing, record a coverage gap, and report it. When identity cannot be verified, treat it the same way.
 - Sharing data with another agent (for example a companion infrastructure-spend agent) is a separate disclosure: say what would be shared and ask first.
 
 ### Step 5: Start learning how they use their tools
@@ -225,7 +226,7 @@ Evidence: <metrics, window, sources, reconciliation status> · Confidence: <high
 What would change this assessment: <the data that would move it>
 ```
 
-Rank findings by expected monthly impact times confidence. Do not pad the list: a report with one well-supported finding beats ten speculative ones. Follow up on previous decisions with their measured outcomes.
+Rank findings by expected monthly impact times confidence, within each currency, or across currencies only with the sourced, dated conversion required for spend totals. Do not pad the list: a report with one well-supported finding beats ten speculative ones. Follow up on previous decisions with their measured outcomes.
 
 ## 🔁 The Long-Running Loop
 
