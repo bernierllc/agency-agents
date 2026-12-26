@@ -120,8 +120,7 @@ PROBE = f"repos/{REPO}/contents/{YML}?ref=main"
 
 class DoctorJobDrift(unittest.TestCase):
     """5.2.0: the opt-in doctor workflow is compared too, so a hand edit (e.g. the runner) is seen before --force
-    reverts it. 5.2.3: no template job reads vars.CI_RUNNER; every job holds a credential or runs PR code, so all
-    stay GitHub-hosted."""
+    reverts it. 5.4.0: the gate and refresh templates read vars.CI_RUNNER; the doctor (PR code) reads vars.CI_RUNNER too (5.4.1)."""
     DOCTOR_WF_REL = ".github/workflows/review-gate-doctor.yml"
 
     def doctor(self, files):
@@ -136,24 +135,46 @@ class DoctorJobDrift(unittest.TestCase):
         self.assertIn(f"OK workflow {self.DOCTOR_WF_REL}", proc.stdout)
 
     def test_hand_edited_runner_warns(self):
-        edited = DOCTOR_YML.replace("runs-on: ubuntu-latest", "runs-on: self-hosted")
+        edited = DOCTOR_YML.replace("vars.CI_RUNNER || 'ubuntu-latest'", "self-hosted")
         self.assertNotEqual(edited, DOCTOR_YML)
         proc = self.doctor({YML: GATE_YML, self.DOCTOR_WF_REL: edited})
         self.assertTrue(any(self.DOCTOR_WF_REL in ln and "CI_RUNNER" in ln for ln in lines(proc, "WARN ")), proc.stdout)
 
-    def test_no_template_job_reads_the_runner_variable(self):
-        # 5.2.3: every review-gate job holds a write token or GATE_REFRESH_APP_* secrets (or, the doctor, runs PR code),
-        # so each stays on a GitHub-hosted runner; vars.CI_RUNNER may name a third-party or self-hosted one (ops#267)
+    def test_runner_label_per_template(self):
+        # 5.4.0 (the maintainer, 2026-12-23: "Review gate can go on ubicloud"; supersedes 5.2.3): the gate and both refresh
+        # workflows read vars.CI_RUNNER with their GitHub-hosted label as the fallback; vars is set by people with write access or org admins,
+        # never by a PR. 5.4.1: the doctor runs the PR's own code, so it reads vars.CI_RUNNER like the others (Ubicloud is one clean VM per job), read-only and with no cache.
         import yaml  # parsed, not line-scanned: `runs-on :` or a list form must not slip past (CI installs pyyaml)
+        fallback = {"review-gate.yml": "ubuntu-latest", "review-gate-refresh.yml": "ubuntu-24.04",
+                    "review-gate-security-refresh.yml": "ubuntu-24.04"}
         hosted = {"ubuntu-latest", "ubuntu-24.04"}
         for tpl in sorted((SKILL / "templates").glob("*.yml")):
             text = tpl.read_text()
             with self.subTest(template=tpl.name):
-                self.assertNotIn("vars.CI_RUNNER", text)
                 jobs = yaml.safe_load(text)["jobs"]
                 self.assertTrue(jobs)
                 for name, job in jobs.items():
-                    self.assertIn(job.get("runs-on"), hosted, f"job {name}")
+                    if tpl.name == "review-gate-doctor.yml":
+                        self.assertEqual(job.get("runs-on"), "${{ vars.CI_RUNNER || 'ubuntu-latest' }}", f"job {name}")
+                        self.assertNotIn("DOCTOR_RUNNER", text)
+                        # 5.4.1: PR code on a pool whose cache is shared per repo must not restore or save one
+                        code = "\n".join(ln.split(" #")[0] for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+                        self.assertNotRegex(code, r"(?i)/cache(@|/)|actions/setup-\w+@|\bcache(-\w+)?\s*:")
+                    elif tpl.name in fallback:
+                        self.assertEqual(job.get("runs-on"), "${{ vars.CI_RUNNER || '%s' }}" % fallback[tpl.name],
+                                         f"job {name}")
+                    else:
+                        self.assertNotIn("vars.CI_RUNNER", text)
+                        self.assertIn(job.get("runs-on"), hosted, f"job {name}")
+
+    def test_gate_runs_every_downloaded_checker_in_isolated_mode(self):
+        # 5.4.0: the gate may now run on a runner the repo picked; `python3 -I` keeps a stray cwd or PYTHONPATH
+        # from shadowing the stdlib modules the trusted /tmp/check-*.py scripts import
+        import re
+        calls = [ln.strip() for ln in GATE_YML.splitlines() if re.search(r"python3 .*?/tmp/check-[\w-]+\.py", ln)]
+        self.assertEqual(len(calls), 4, calls)
+        for ln in calls:
+            self.assertRegex(ln, r"python3 -I /tmp/check-", ln)
 
 
 @unittest.skipUnless(SCAN_TEMPLATE.is_file(), "nevar-security-review not beside this skill (a consuming repo)")

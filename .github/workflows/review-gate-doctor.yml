@@ -1,4 +1,5 @@
-# Review Gate doctor: optional, written by `install-workflow.py --doctor-job`. Installed from
+# Review Gate doctor: optional, written by `install-workflow.py --doctor-job` and refreshed by any install where it
+# is already present. Installed from
 # bernierllc/claude-skills skill `review-gate`.
 #
 # Runs this repo's OWN vendored doctor (.claude/skills/review-gate, committed by `aec install skill
@@ -22,9 +23,13 @@ permissions:
 
 jobs:
   doctor:
-    # GitHub-hosted on purpose: this job runs the PR's own code, so it never shares CI_RUNNER's runner with the
-    # privileged gate and refresh jobs (a persistent self-hosted host would let a PR reach their credentials)
-    runs-on: ubuntu-latest
+    # This job runs the PR's own code and reads the same CI_RUNNER as the gate and refresh jobs. That is safe only
+    # while CI_RUNNER is an ephemeral one-job-per-VM pool (a fresh VM for every job, as Ubicloud gives: no shared host
+    # or disk), so a PR cannot plant anything a later privileged job would read. vars is set by people with write
+    # access or org admins, never by a PR. Unset, the job stays on GitHub-hosted ubuntu-latest (SKILL.md, 5.4.1).
+    # Two limits stay: read-only token with no secrets (above), and no cache restore or cache action here (a runner
+    # cache can be shared per repo, so PR code could poison what a privileged job restores).
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

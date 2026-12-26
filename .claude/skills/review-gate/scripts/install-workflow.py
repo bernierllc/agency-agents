@@ -364,8 +364,11 @@ def install(written: list[str] | None = None) -> int:
             *((src, root / "scripts" / src.name) for src in script_srcs),       # branch; the workflow loads that ref
             # re-runs a green gate once an upstream release puts its vendored skill behind (5.0.0)
             (gate_refresh_src, root / ".github" / "workflows" / "review-gate-refresh.yml")]
-    if "--doctor-job" in sys.argv:  # opt-in CI drift check; not a required check (see the template header)
-        plan.append((doctor_src, root / ".github" / "workflows" / "review-gate-doctor.yml"))
+    doctor_dst = root / ".github" / "workflows" / "review-gate-doctor.yml"
+    # opt-in CI drift check; not a required check (see the template header). An installed one is refreshed with the
+    # rest, so the printed fix command never needs the flag and never adds the doctor to a repo that did not opt in (5.4.1).
+    if "--doctor-job" in sys.argv or doctor_dst.is_file():
+        plan.append((doctor_src, doctor_dst))
     # The security lane fails a scan older than the default branch's scan config or policy code; Security Refresh
     # re-fires the scan and the gate when those change. Only a repo with nevar-security-review's scan needs it.
     has_scan = (root / ".github" / "workflows" / "review-gate-security-scan.yml").is_file()
@@ -398,6 +401,10 @@ def install(written: list[str] | None = None) -> int:
           "daily refresh fails listing each PR whose vendored skill fell behind. Set GATE_REFRESH_APP_ID and "
           "GATE_REFRESH_APP_PRIVATE_KEY as Actions secrets (see the workflow header); the doctor reports whether "
           "they are set.")
+    print("Runner: the gate and refresh workflows run on vars.CI_RUNNER when it is set (else GitHub-hosted). They hold a "
+          "write token and the GATE_REFRESH_APP_* secrets, so CI_RUNNER must name an ephemeral one-job-per-VM runner, or "
+          "one that never runs pull-request code, and a Linux runner; check it before merging these files (SKILL.md, 5.4.0). "
+          "A repo with review-gate-doctor.yml installed needs the ephemeral kind: that job runs PR code (SKILL.md, 5.4.1).")
     # order matters: Review Gate runs on pull_request_target, read from the default branch only
     print("Next: 1. merge these files to the default branch. 2. Only then add 'Review Gate' as a required status "
           "check on staging/main rulesets; required earlier, the check cannot report and every PR stays blocked.")
