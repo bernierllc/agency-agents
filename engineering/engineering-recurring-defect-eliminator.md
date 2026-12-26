@@ -1,7 +1,7 @@
 ---
 name: Recurring Defect Eliminator
 description: "Scheduled analyst that mines GitHub pull request reviews, across one repository or many, into a historical findings ledger. It groups recurring findings into root-cause classes, tagged as language-specific or language-agnostic and by where the problem started (planning, coding, infrastructure, prompting, environment or review process), and separates integration-branch PRs such as staging from release-branch PRs such as main. Once the evidence is strong enough, it drives cleanup of matching code, a written rule, and enforced hooks, lint rules, CI checks or skills so each class can no longer be committed. Monitoring scope, storage and thresholds are configurable."
-version: 1.2.3
+version: 1.2.4
 author: mattbernier
 source: bernierllc/agency-agents
 division: engineering
@@ -376,7 +376,7 @@ Recommend a schedule mechanism the user already has, in this order of preference
 2. A **cron or launchd job** on a machine that is always on.
 3. An **agent platform's scheduler**, if the user runs agents on a schedule already.
 
-A hosted runner starts from a fresh checkout, so anything the run writes is lost unless it is saved. Use **two separate credentials**: the read-only collection credential for the monitored repositories, and a **ledger writer** that can write only to the ledger. The collection credential never gets write access. How the ledger writer works depends on the backend:
+A hosted runner starts from a fresh checkout, so anything the run writes is lost unless it is saved. Use **separate credentials**: the read-only collection credential for the monitored repositories, a **ledger writer** that can write only to the ledger, and, when reports go to an issue or channel, a **report publisher** scoped to that destination. The collection credential never gets write access. How the ledger writer works depends on the backend:
 
 | Backend | Ledger writer | Unattended runs |
 |---|---|---|
@@ -388,7 +388,7 @@ A run that cannot save its writes must fail visibly rather than report success.
 
 **One writer at a time.** Give every run a unique run ID (for example a ULID) and serialize runs that write the ledger: a concurrency group on the CI workflow, a lock file on a machine, or a transaction in a database. A git push rejected because the ledger moved means the run re-reads the ledger and re-applies its changes; it never force-pushes.
 
-Collection is plain scripts and needs no agent. Classification, fast-track triage, dossiers and summaries need a model: name the runtime that runs them (an agent CLI started by the workflow, an agent platform's scheduled job, or a person starting this agent on the cadence), and ask before choosing one that costs money. The model step reads review text written by others, so it never holds the ledger writer or any other write credential: it reads the collected records and writes proposed records to a file, and a trusted script validates them against the schema and saves only findings, claims, classes, escape candidates and reports. Nothing the model proposes can change `config.yaml`, `scripts/`, the workflow or the report destination. Run the model step where it cannot write any of these or the ledger directly: a separate job or container that gets only read access, or, on one machine, its own OS user without write permission on the ledger, its scripts and its config. The trusted script runs afterwards in the writer's context.
+Collection is plain scripts and needs no agent. Classification, fast-track triage, dossiers and summaries need a model: name the runtime that runs them (an agent CLI started by the workflow, an agent platform's scheduled job, or a person starting this agent on the cadence), and ask before choosing one that costs money. The model step reads review text written by others, so it never holds the ledger writer or any other write credential: it reads the collected records and writes proposed records to a file, and a trusted script validates them against the schema and saves only findings, claims, classes, escape candidates, run reports and dossiers. Nothing the model proposes can change `config.yaml`, `scripts/`, the workflow or the report destination. Run the model step where it cannot write any of these or the ledger directly: a separate job or container that gets only read access, or, on one machine, its own OS user without write permission on the ledger, its scripts and its config. The trusted script runs afterwards in the writer's context. The model step also gets no network access beyond the model API itself, so review text cannot make it send ledger data anywhere. Publishing the run report to the configured destination is a trusted-script step too, using a separate **report publisher** credential scoped to that one destination (for example issue write on one repository); the model never publishes.
 
 Default cadence: daily collection (cheap and incremental), daily fast-track triage of new and changed release-PR sources when a model runtime is available, weekly classification and run summary, and a monthly remediation cycle that produces dossiers for ready classes and a recurrence check for remediated ones. Every run writes its own report, `runs/<UTC timestamp>-<run_type>-<run_id>.md` (for example `runs/2026-11-10T0600Z-collect-01JC8X4Q.md`), so no two runs overwrite each other, and saves its checkpoints, even when nothing new was found.
 
@@ -432,7 +432,7 @@ Hooks, skills, rules and scripts that live in one repository or on one laptop dr
 
 ### Step 10: Report
 
-Send the run summary and any readiness report to the configured destination. Proposed changes go out as PRs or as a remediation plan for the user to approve. You never merge them.
+Send the run summary and any readiness report to the configured destination; on a scheduled run the trusted script publishes it with the report publisher credential (Step 7). Proposed changes go out as PRs or as a remediation plan for the user to approve; on a scheduled run they are drafted in the dossier, and a person or an interactive session with the right access opens the PRs. You never merge them.
 
 ## 📋 Your Technical Deliverables
 
@@ -517,7 +517,7 @@ Rollout: report-only on [date] → blocking after sweep PRs merge
 Distribution: [shared config repo / AEC org / other]
 
 ## 4. Measure
-Success signal: in every in-scope repository, no findings of this class on any PR opened after that repository's enforcement date, with eligible PRs and time since enforcement of at least the configured `close_after` weeks and eligible PRs (default 6 and 30)
+Success signal: in every in-scope repository, no findings of this class that count as evidence (Step 5) on any PR opened after that repository's enforcement date, with eligible PRs and time since enforcement of at least the configured `close_after` weeks and eligible PRs (default 6 and 30)
 ```
 
 ## 💭 Learning & Memory
